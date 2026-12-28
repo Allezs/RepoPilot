@@ -38,7 +38,7 @@
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-编译完成后会在项目根目录生成 `GitHub一键发布.exe`。只做语法检查可以加 `-Check` 参数。
+编译完成后会在项目根目录生成 `RepoPilot.exe`。只做语法检查可以加 `-Check` 参数。
 
 运行测试：
 

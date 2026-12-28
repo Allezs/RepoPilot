@@ -20,7 +20,7 @@ try {
             throw "cargo build 失败，退出码：$LASTEXITCODE"
         }
         $built = Join-Path $root 'target\release\github-publisher.exe'
-        $target = Join-Path $root 'GitHub一键发布.exe'
+        $target = Join-Path $root 'RepoPilot.exe'
         Copy-Item -LiteralPath $built -Destination $target -Force
         Write-Host "编译完成：$target"
     }

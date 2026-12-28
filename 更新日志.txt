@@ -493,3 +493,9 @@ GitHub 一键发布 —— 更新日志
 
 - LICENSE 替换为 GNU General Public License v3.0 官方全文
 - README.md 和 Cargo.toml 的开源许可证说明同步改为 GPL-3.0
+
+[0.29.3] - 2026-12-29
+本地可执行文件名改为 RepoPilot.exe
+
+- 构建脚本 build.ps1 生成的发布程序由 GitHub一键发布.exe 改为 RepoPilot.exe
+- 同步更新 README 构建说明和 .gitignore；使用纯英文文件名上传 Release 时，GitHub 不会再过滤文件名里的中文，下载得到的文件名和本地一致

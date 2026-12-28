@@ -2,7 +2,7 @@
 /target/
 
 # 构建脚本复制到根目录的发布程序
-/GitHub一键发布.exe
+/RepoPilot.exe
 *.exe
 *.pdb
 
