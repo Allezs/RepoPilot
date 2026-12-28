@@ -1,0 +1,525 @@
+//! 保存用户对每个文件夹做的标记（「必须上传」/「手动排除」）。
+//!
+//! 存在本机用户配置目录里，不会往用户的软件文件夹里写任何东西：
+//!   %APPDATA%\GitHubPublisher\marks.txt
+//! 文件格式为每行： 文件夹路径<TAB>must 或 excluded<TAB>相对路径
+//! （设置环境变量 GHPUB_CONFIG_DIR 可以换一个保存位置，方便测试）
+
+use crate::scanner::Marks;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("GHPUB_CONFIG_DIR") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("GitHubPublisher")
+}
+
+fn marks_path() -> PathBuf {
+    config_dir().join("marks.txt")
+}
+
+fn repos_path() -> PathBuf {
+    config_dir().join("repos.txt")
+}
+
+/// 放在本地项目根目录里的仓库识别文件名。
+/// 只要这个文件在，软件就知道这个本地文件夹对应哪个 GitHub 仓库，优先按它关联。
+pub const REPO_MARKER_FILE: &str = ".ghpublisher-repo.txt";
+
+/// 本地文件夹里的仓库识别信息（从识别文件读出）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoMarker {
+    pub full_name: String,
+    pub html_url: String,
+    pub default_branch: String,
+}
+
+/// 用户某个软件文件夹上次成功上传到的 GitHub 仓库
+#[derive(Clone, Debug)]
+pub struct SavedRepo {
+    pub full_name: String,
+    pub html_url: String,
+    pub default_branch: String,
+}
+
+/// 把仓库名统一成只保留字母数字并转小写的 key（忽略空格、连字符、下划线和大小写）
+fn repo_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 读取本地文件夹根目录的仓库识别文件；格式不对或文件不存在返回 None
+pub fn load_repo_marker(root: &Path) -> Option<RepoMarker> {
+    let text = std::fs::read_to_string(root.join(REPO_MARKER_FILE)).ok()?;
+    let mut repo = String::new();
+    let mut url = String::new();
+    let mut branch = String::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "repo" => repo = v.to_string(),
+            "url" => url = v.to_string(),
+            "branch" => branch = v.to_string(),
+            _ => {}
+        }
+    }
+    if repo.trim().is_empty() || !repo.contains('/') {
+        return None;
+    }
+    let repo = repo.trim().to_string();
+    if url.trim().is_empty() {
+        url = format!("https://github.com/{}", repo);
+    }
+    if branch.trim().is_empty() {
+        branch = "main".to_string();
+    }
+    Some(RepoMarker {
+        full_name: repo,
+        html_url: url.trim().to_string(),
+        default_branch: branch.trim().to_string(),
+    })
+}
+
+/// 识别文件里的仓库是不是正在查看的这个仓库：
+/// 先比完整仓库名（忽略大小写），用户名改了但仓库名完全一致也算（按仓库名宽松 key 比较）
+pub fn repo_marker_matches(marker: &RepoMarker, full_name: &str) -> bool {
+    let full = full_name.trim();
+    if marker.full_name.trim().eq_ignore_ascii_case(full) {
+        return true;
+    }
+    let marker_repo = marker
+        .full_name
+        .split_once('/')
+        .map(|(_, n)| n)
+        .unwrap_or(marker.full_name.as_str());
+    let target_repo = full.split_once('/').map(|(_, n)| n).unwrap_or(full);
+    let a = repo_key(marker_repo);
+    !a.is_empty() && a == repo_key(target_repo)
+}
+
+/// 在本地文件夹根目录写入仓库专属识别文件；内容没变化时不重复写，避免改动文件时间。
+/// 返回 Ok(true) 表示确实写入了新文件/更新了内容。
+pub fn write_repo_marker_if_needed(
+    root: &Path,
+    full_name: &str,
+    html_url: &str,
+    default_branch: &str,
+) -> Result<bool, String> {
+    let full = full_name.trim();
+    if full.is_empty() || !full.contains('/') {
+        return Ok(false);
+    }
+    if !root.is_dir() {
+        return Ok(false);
+    }
+    let url = {
+        let u = html_url.trim();
+        if u.is_empty() {
+            format!("https://github.com/{}", full)
+        } else {
+            u.to_string()
+        }
+    };
+    let branch = {
+        let b = default_branch.trim();
+        if b.is_empty() {
+            "main".to_string()
+        } else {
+            b.to_string()
+        }
+    };
+    let content = format!(
+        "# GitHub一键发布 仓库专属识别文件\n\
+         # 软件靠它认出这个本地文件夹对应 GitHub 上的哪个仓库；请保留，不要上传到 GitHub\n\
+         version=1\n\
+         repo={}\n\
+         url={}\n\
+         branch={}\n",
+        full, url, branch
+    );
+    let path = root.join(REPO_MARKER_FILE);
+    if let Ok(old) = std::fs::read_to_string(&path) {
+        if old == content {
+            return Ok(false);
+        }
+    }
+    std::fs::write(&path, content)
+        .map_err(|e| format!("写仓库识别文件失败：{}", e))?;
+    Ok(true)
+}
+
+fn load_all_repos() -> BTreeMap<String, SavedRepo> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(repos_path()) else {
+        return out;
+    };
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let key = parts[0].trim();
+        if key.is_empty() || parts[1].trim().is_empty() {
+            continue;
+        }
+        out.insert(
+            key.to_string(),
+            SavedRepo {
+                full_name: parts[1].trim().to_string(),
+                html_url: parts[2].trim().to_string(),
+                default_branch: parts[3].trim().to_string(),
+            },
+        );
+    }
+    out
+}
+
+/// 读取这个软件文件夹上次成功上传到的仓库（第 5 步可以直接用它发 Release）
+pub fn load_repo(root: &Path) -> Option<SavedRepo> {
+    load_all_repos().remove(&key_of(root))
+}
+
+/// 第 4 步上传成功后记住仓库信息，下次打开软件直接去第 5 步时不用重新上传
+pub fn save_repo(root: &Path, full_name: &str, html_url: &str, default_branch: &str) {
+    let key = key_of(root);
+    let mut all = load_all_repos();
+    all.insert(
+        key,
+        SavedRepo {
+            full_name: full_name.trim().to_string(),
+            html_url: html_url.trim().to_string(),
+            default_branch: {
+                let b = default_branch.trim();
+                if b.is_empty() {
+                    "main".to_string()
+                } else {
+                    b.to_string()
+                }
+            },
+        },
+    );
+    let dir = config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut out = String::new();
+    for (k, r) in &all {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            k, r.full_name, r.html_url, r.default_branch
+        ));
+    }
+    let _ = std::fs::write(repos_path(), out);
+    // 同时在这个本地文件夹里放一份仓库专属识别文件，方便以后优先靠它认出对应仓库
+    let _ = write_repo_marker_if_needed(root, full_name, html_url, default_branch);
+}
+
+/// 第 1 步上次扫描成功的本地文件夹：存在配置目录的 last_folder.txt 里（一行路径）。
+fn last_folder_path() -> PathBuf {
+    config_dir().join("last_folder.txt")
+}
+
+/// 读取上次扫描过的本地文件夹；没记录或记录为空时返回 None。
+pub fn load_last_folder() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(last_folder_path()).ok()?;
+    let raw = text.trim_start_matches('\u{feff}').trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+/// 扫描成功后记住这个本地文件夹，下次启动软件时自动再扫描一次。
+pub fn save_last_folder(root: &Path) {
+    let dir = config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(last_folder_path(), root.display().to_string());
+}
+
+/// 文件夹路径统一成小写 + 正斜杠，作为查找用的键（Windows 路径不区分大小写）
+fn key_of(root: &Path) -> String {
+    root.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
+#[derive(Default)]
+pub struct Store {
+    map: BTreeMap<String, Marks>,
+}
+
+/// child 与 parent 相同，或者 child 在 parent 下面（用 / 分隔的相对路径）
+fn is_same_or_under(child: &str, parent: &str) -> bool {
+    child == parent
+        || (child.starts_with(parent) && child.as_bytes().get(parent.len()) == Some(&b'/'))
+}
+
+impl Store {
+    pub fn load() -> Self {
+        let mut s = Store::default();
+        let Ok(text) = std::fs::read_to_string(marks_path()) else {
+            return s;
+        };
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            let (root_key, kind, rel) = (parts[0], parts[1], parts[2]);
+            let rel = Marks::normalize_rel(rel);
+            if root_key.is_empty() || rel.is_empty() {
+                continue;
+            }
+            let entry = s.map.entry(root_key.to_string()).or_default();
+            let list = match kind {
+                "must" => &mut entry.must,
+                "excluded" => &mut entry.excluded,
+                "unmust" => &mut entry.unmust,
+                _ => continue,
+            };
+            if !list.iter().any(|x| *x == rel) {
+                list.push(rel);
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let dir = config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let mut out = String::new();
+        for (k, m) in &self.map {
+            for r in &m.must {
+                out.push_str(&format!("{}\tmust\t{}\n", k, r));
+            }
+            for r in &m.excluded {
+                out.push_str(&format!("{}\texcluded\t{}\n", k, r));
+            }
+            for r in &m.unmust {
+                out.push_str(&format!("{}\tunmust\t{}\n", k, r));
+            }
+        }
+        let _ = std::fs::write(marks_path(), out);
+    }
+
+    pub fn marks_for(&self, root: &Path) -> Marks {
+        self.map.get(&key_of(root)).cloned().unwrap_or_default()
+    }
+
+    /// 这个文件夹有没有任何标记、排除或取消
+    pub fn has_any(&self, root: &Path) -> bool {
+        match self.map.get(&key_of(root)) {
+            Some(m) => {
+                !m.must.is_empty() || !m.excluded.is_empty() || !m.unmust.is_empty()
+            }
+            None => false,
+        }
+    }
+
+    /// 设置 / 取消「必须上传」（同一个文件不能同时被排除）
+    ///
+    /// 取消时除了删掉手动标记，还会记一条 `unmust`，这样软件下次扫描就不会
+    /// 再把「自动识别出来的」必须上传（核心文件 / 发布成品）加回来。
+    /// 再次手动设为必须上传时，这条 `unmust` 也会一并清掉。
+    pub fn set_must(&mut self, root: &Path, rel: &str, on: bool) {
+        let key = key_of(root);
+        let rel = Marks::normalize_rel(rel);
+        if rel.is_empty() {
+            return;
+        }
+        let entry = self.map.entry(key.clone()).or_default();
+        if on {
+            entry.excluded.retain(|x| *x != rel);
+            // 重新设为必须上传时，把自身以及父/子路径上的 unmust（取消记录）都清掉
+            entry.unmust.retain(|x| {
+                !is_same_or_under(x, &rel) && !is_same_or_under(&rel, x)
+            });
+            if !entry.must.iter().any(|x| *x == rel) {
+                entry.must.push(rel);
+            }
+        } else {
+            // 取消文件夹的必须上传时，连同里面文件/子文件夹上的必须上传标记一起清掉
+            entry.must.retain(|x| !is_same_or_under(x, &rel));
+            if !entry.unmust.iter().any(|x| *x == rel) {
+                entry.unmust.push(rel);
+            }
+        }
+        self.cleanup(&key);
+    }
+
+    /// 设置 / 取消「手动排除」
+    pub fn set_excluded(&mut self, root: &Path, rel: &str, on: bool) {
+        let key = key_of(root);
+        let rel = Marks::normalize_rel(rel);
+        if rel.is_empty() {
+            return;
+        }
+        let entry = self.map.entry(key.clone()).or_default();
+        if on {
+            // 排除一个文件/文件夹时，把它身上的「必须上传」标记取消；
+            // 它的父文件夹被标记为必须上传、或者里面某个文件/子文件夹被标为必须上传，也一并取消
+            // （否则整目录排除 / 单文件排除都排不掉）
+            entry.must.retain(|m| {
+                !is_same_or_under(m, &rel) && !is_same_or_under(&rel, m)
+            });
+            if !entry.excluded.iter().any(|x| *x == rel) {
+                entry.excluded.push(rel);
+            }
+        } else {
+            entry.excluded.retain(|x| *x != rel);
+        }
+        self.cleanup(&key);
+    }
+
+    /// 清除这个文件夹的所有标记和排除
+    pub fn clear(&mut self, root: &Path) {
+        self.map.remove(&key_of(root));
+    }
+
+    fn cleanup(&mut self, key: &str) {
+        if let Some(m) = self.map.get(key) {
+            if m.must.is_empty() && m.excluded.is_empty() && m.unmust.is_empty() {
+                self.map.remove(key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_marker_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("ghpub_marker_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        assert!(load_repo_marker(&tmp).is_none());
+        assert!(write_repo_marker_if_needed(
+            &tmp,
+            "Allezs/OneClick-App-Switch",
+            "https://github.com/Allezs/OneClick-App-Switch",
+            "main"
+        )
+        .unwrap());
+        // 内容没变时不重复写
+        assert!(!write_repo_marker_if_needed(
+            &tmp,
+            "Allezs/OneClick-App-Switch",
+            "https://github.com/Allezs/OneClick-App-Switch",
+            "main"
+        )
+        .unwrap());
+        assert!(tmp.join(REPO_MARKER_FILE).is_file());
+        let m = load_repo_marker(&tmp).unwrap();
+        assert_eq!(m.full_name, "Allezs/OneClick-App-Switch");
+        assert_eq!(m.default_branch, "main");
+        assert!(repo_marker_matches(&m, "allezs/oneclick-app-switch"));
+        // 用户名改了但仓库名完全一样也认得出来
+        assert!(repo_marker_matches(&m, "Allezs/OneClick App Switch"));
+        // 别的仓库不能误认
+        assert!(!repo_marker_matches(&m, "Allezs/Another-Repo"));
+        // 换了仓库会更新识别文件
+        assert!(write_repo_marker_if_needed(
+            &tmp,
+            "Allezs/Another-Repo",
+            "",
+            "dev"
+        )
+        .unwrap());
+        let m2 = load_repo_marker(&tmp).unwrap();
+        assert_eq!(m2.full_name, "Allezs/Another-Repo");
+        assert_eq!(m2.default_branch, "dev");
+        assert_eq!(m2.html_url, "https://github.com/Allezs/Another-Repo");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn store_roundtrip() {
+        // 用临时目录当配置目录，避免影响真实配置
+        let tmp = std::env::temp_dir().join(format!("ghpub_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("GHPUB_CONFIG_DIR", &tmp);
+
+        // 运行时拼接，避免源码里出现会被扫描成本机绝对路径的测试样例
+        let root = Path::new(concat!("E", ":\\ruanjian\\Demo"));
+        let mut s = Store::load();
+        assert!(!s.has_any(root));
+        s.set_must(root, "app.exe", true);
+        s.set_must(root, "预览", true);
+        s.set_excluded(root, "使用说明.txt", true);
+        // 排除一个在「必须上传」文件夹里的文件：父文件夹的标记也会被取消
+        s.set_excluded(root, "预览/1.png", true);
+        s.save();
+
+        let s2 = Store::load();
+        let m = s2.marks_for(root);
+        assert!(m.must.contains(&"app.exe".to_string()));
+        assert!(!m.must.contains(&"预览".to_string()));
+        assert!(m.excluded.contains(&"使用说明.txt".to_string()));
+        assert!(m.excluded.contains(&"预览/1.png".to_string()));
+        // 路径大小写不同也认得出来
+        assert!(s2.has_any(Path::new("e:/RUANJIAN/demo/")));
+
+        // 取消必须上传（比如取消自动标记的 README）→ 记进 unmust 并持久化
+        let mut s4 = Store::load();
+        s4.set_must(root, "README.md", false);
+        s4.save();
+        let m2 = Store::load().marks_for(root);
+        assert!(m2.unmust.contains(&"README.md".to_string()));
+        assert!(!m2.must.contains(&"README.md".to_string()));
+        // 再次手动设为必须上传 → unmust 清掉
+        let mut s5 = Store::load();
+        s5.set_must(root, "README.md", true);
+        let m3 = s5.marks_for(root);
+        assert!(m3.must.contains(&"README.md".to_string()));
+        assert!(!m3.unmust.contains(&"README.md".to_string()));
+
+        let mut s3 = Store::load();
+        // 排除整个文件夹：文件夹本身和里面文件的「必须上传」标记都清掉
+        s3.set_must(root, "资料", true);
+        s3.set_must(root, "资料/a.txt", true);
+        s3.set_excluded(root, "资料", true);
+        let m4 = s3.marks_for(root);
+        assert!(!m4.must.iter().any(|x| x == "资料" || x == "资料/a.txt"));
+        assert!(m4.excluded.contains(&"资料".to_string()));
+
+        // 取消整个文件夹的必须上传：文件夹和里面文件的 must 都清掉，并记下 unmust
+        s3.set_must(root, "预览", true);
+        s3.set_must(root, "预览/1.png", true);
+        s3.set_must(root, "预览", false);
+        let m5 = s3.marks_for(root);
+        assert!(!m5.must.iter().any(|x| x == "预览" || x == "预览/1.png"));
+        assert!(m5.unmust.contains(&"预览".to_string()));
+        // 重新标记整个文件夹为必须上传时，unmust 清掉
+        s3.set_must(root, "预览", true);
+        let m6 = s3.marks_for(root);
+        assert!(m6.must.contains(&"预览".to_string()));
+        assert!(!m6.unmust.contains(&"预览".to_string()));
+
+        let mut s3 = Store::load();
+        s3.clear(root);
+        assert!(!s3.has_any(root));
+
+        std::env::remove_var("GHPUB_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

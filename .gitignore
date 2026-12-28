@@ -1,0 +1,28 @@
+# Rust 构建输出
+/target/
+
+# 构建脚本复制到根目录的发布程序
+/GitHub一键发布.exe
+*.exe
+*.pdb
+
+# 日志与临时文件
+*.log
+*.tmp
+*.bak
+
+# 本地环境与敏感凭据（不要提交到仓库）
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+id_rsa
+id_ed25519
+.netrc
+.git-credentials
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
