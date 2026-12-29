@@ -677,6 +677,8 @@ struct App {
     release_saved_full: Option<String>,
     release_tag: String,
     release_title: String,
+    /// 上一次自动填写（不是用户手动修改）的发布标题；用来判断自动结果回来时能不能覆盖输入框
+    release_title_auto_value: String,
     release_notes: String,
     /// 已勾选要作为 Release 附件上传的安装包（相对路径）
     release_selected: HashSet<String>,
@@ -689,8 +691,10 @@ struct App {
     latest_busy: bool,
     latest_note: Option<String>,
     latest_error: Option<String>,
-    latest_tx: Sender<Result<Option<String>, String>>,
-    latest_rx: Receiver<Result<Option<String>, String>>,
+    latest_tx: Sender<(bool, Result<Option<github::LatestReleaseSummary>, String>)>,
+    latest_rx: Receiver<(bool, Result<Option<github::LatestReleaseSummary>, String>)>,
+    /// 进入第 5 步、换仓库或重新扫描后，用上次 Release 的标题自动填一次发布标题
+    auto_title_fetch_wanted: bool,
     release_busy: bool,
     release_status: String,
     release_error: Option<String>,
@@ -852,6 +856,7 @@ impl App {
             release_saved_full: None,
             release_tag: String::new(),
             release_title: String::new(),
+            release_title_auto_value: String::new(),
             release_notes: String::new(),
             release_selected: HashSet::new(),
             release_manual_files: Vec::new(),
@@ -862,6 +867,7 @@ impl App {
             latest_error: None,
             latest_tx,
             latest_rx,
+            auto_title_fetch_wanted: false,
             release_busy: false,
             release_status: String::new(),
             release_error: None,
@@ -2230,38 +2236,87 @@ impl App {
         });
     }
 
-    // 后台线程读取仓库最近一次 Release 的版本号，用来建议下一个版本
-    fn start_fetch_latest_tag(&mut self, ctx: &egui::Context) {
+    // 后台线程读取仓库最近一次 Release 的版本号和发布标题：
+    // manual=true 是点击「按最新 Release 建议」，会连同发布标题一起更新；
+    // manual=false 是进入第 5 步时自动参考上次标题填写，不打扰用户也不覆盖手动修改。
+    fn start_fetch_latest_tag(&mut self, ctx: &egui::Context, manual: bool) {
         if self.latest_busy {
             return;
         }
         let Some(user) = self.github_user.clone() else {
-            self.latest_error = Some("请先登录 GitHub。".into());
+            if manual {
+                self.latest_error = Some("请先登录 GitHub。".into());
+            }
             return;
         };
         let token = self.token_input.trim().to_string();
         if token.is_empty() {
-            self.latest_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            if manual {
+                self.latest_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            }
             return;
         }
         let repo_name = match github::validate_repo_name(&self.release_repo_name) {
             Ok(n) => n,
             Err(e) => {
-                self.latest_error = Some(format!("先选好仓库：{}", e));
+                if manual {
+                    self.latest_error = Some(format!("先选好仓库：{}", e));
+                }
                 return;
             }
         };
         self.latest_busy = true;
+        self.auto_title_fetch_wanted = false;
         self.latest_note = None;
         self.latest_error = None;
         let full_name = format!("{}/{}", user, repo_name);
         let tx = self.latest_tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let res = github::latest_release_tag(&token, &full_name);
-            let _ = tx.send(res);
+            let res = github::latest_release_summary(&token, &full_name);
+            let _ = tx.send((manual, res));
             ctx2.request_repaint();
         });
+    }
+
+    /// 进入第 5 步（或换了仓库）时，自动读一次上次 Release 标题来填写发布标题
+    fn maybe_start_auto_title_fetch(&mut self, ctx: &egui::Context) {
+        if !self.auto_title_fetch_wanted || self.latest_busy {
+            return;
+        }
+        if self.release_repo_name.trim().is_empty() || self.token_input.trim().is_empty() {
+            return;
+        }
+        if github::validate_repo_name(&self.release_repo_name).is_err() {
+            return;
+        }
+        self.auto_title_fetch_wanted = false;
+        self.start_fetch_latest_tag(ctx, false);
+    }
+
+    /// 没有上次 Release 标题可参考时，用扫描到的软件名 + 当前版本号兜底
+    fn default_release_title_for_tag(&self, tag: &str) -> String {
+        let project_name = self
+            .report
+            .as_ref()
+            .and_then(|rep| {
+                rep.project
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .or_else(|| {
+                        rep.root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                    })
+            })
+            .unwrap_or_else(|| "我的软件".to_string());
+        let tag = tag.trim();
+        if tag.is_empty() {
+            project_name.trim().to_string()
+        } else {
+            format!("{} {}", project_name.trim(), tag)
+        }
     }
 
     /// 第 5 步：当前勾选要作为 Release 附件上传的本地文件（扫描出来的附件 + 手动选择的附件）。
@@ -2549,6 +2604,7 @@ impl App {
             if !self.release_fields_ready {
                 self.release_tag = "v1.0.0".into();
                 self.release_title.clear();
+                self.release_title_auto_value.clear();
                 self.release_notes = "## 更新内容\n\n- 发布 v1.0.0 版本".into();
                 self.release_selected.clear();
                 self.release_fields_ready = true;
@@ -2609,6 +2665,11 @@ impl App {
         let ver = if ver.is_empty() { "1.0.0" } else { ver };
         self.release_tag = format!("v{}", ver);
         self.release_title = format!("{} v{}", project_name.trim(), ver);
+        self.release_title_auto_value = self.release_title.clone();
+        if force_refresh {
+            self.latest_note = None;
+            self.latest_error = None;
+        }
         self.release_notes = notes;
         self.release_selected = candidates.into_iter().collect();
         self.release_root = Some(root);
@@ -3747,6 +3808,7 @@ impl App {
         let mut pick_assets = false;
         let mut cancel_release = false;
         let mut check_dups = false;
+        let mut repo_edited = false;
 
         let Some(user) = self.github_user.clone() else {
             card().show(ui, |ui| {
@@ -3833,6 +3895,9 @@ impl App {
             return;
         }
 
+        // 进入第 5 步（或换了仓库）后，自动读一次上次 Release 的标题来填发布标题
+        self.maybe_start_auto_title_fetch(ctx);
+
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -3873,12 +3938,15 @@ impl App {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
                 let edit_w = (ui.available_width() - 360.0).max(200.0);
-                ui.add(
+                let repo_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.release_repo_name)
                         .hint_text("例如 my-first-app")
                         .desired_width(edit_w)
                         .align(egui::Align2::LEFT_CENTER),
                 );
+                if repo_resp.lost_focus() && repo_resp.changed() {
+                    repo_edited = true;
+                }
                 let name_now = self.release_repo_name.trim();
                 ui.label(
                     RichText::new(format!(
@@ -3972,6 +4040,7 @@ impl App {
                             self.release_saved_full = None;
                         }
                         self.release_repo_name = n;
+                        self.auto_title_fetch_wanted = true;
                     }
                 }
                 if self.repos_loading {
@@ -4062,6 +4131,11 @@ impl App {
                     .hint_text("例如：我的软件 v1.0.0")
                     .desired_width(f32::INFINITY)
                     .align(egui::Align2::LEFT_CENTER),
+            );
+            ui.label(
+                RichText::new("自动填写的标题会参考上次 Release 标题里除版本号之外的名称，再拼上当前版本号；可以随时手动修改。")
+                    .size(12.0)
+                    .color(TEXT_SUB),
             );
 
             ui.add_space(8.0);
@@ -4307,6 +4381,9 @@ impl App {
             }
         });
 
+        if repo_edited {
+            self.auto_title_fetch_wanted = true;
+        }
         if cancel_release {
             if let Some(c) = &self.release_cancel {
                 c.store(true, Ordering::Relaxed);
@@ -4320,7 +4397,7 @@ impl App {
             self.start_fetch_repos(ctx);
         }
         if fetch_latest_tag {
-            self.start_fetch_latest_tag(ctx);
+            self.start_fetch_latest_tag(ctx, true);
         }
         if pick_assets {
             if let Some(files) = rfd::FileDialog::new()
@@ -5782,33 +5859,61 @@ impl eframe::App for App {
             }
         }
 
-        // 接收「按最新 Release 建议版本号」的结果
+        // 接收最近一次 Release 的版本号和发布标题：
+        // 手动点按钮时更新版本号和标题；进入第 5 步自动读取时只参考上次标题填写，不覆盖手动改过的标题
         if self.latest_busy {
             match self.latest_rx.try_recv() {
-                Ok(Ok(Some(old_tag))) => {
+                Ok((manual, Ok(Some(summary)))) => {
                     self.latest_busy = false;
-                    let next = next_release_tag(&old_tag);
-                    self.release_tag = next.clone();
-                    self.latest_error = None;
-                    self.latest_note = Some(format!(
-                        "这个仓库最近发布的版本是 {}，已帮你把版本号改成 {}。",
-                        old_tag, next
-                    ));
-                }
-                Ok(Ok(None)) => {
-                    self.latest_busy = false;
-                    self.latest_error = None;
-                    if self.release_tag.trim().is_empty() {
-                        self.release_tag = "v1.0.0".into();
+                    if manual {
+                        let next = next_release_tag(&summary.tag_name);
+                        let title = release_title_from_previous(
+                            &summary.title,
+                            &summary.tag_name,
+                            &next,
+                        )
+                        .unwrap_or_else(|| self.default_release_title_for_tag(&next));
+                        self.release_tag = next.clone();
+                        self.release_title = title.clone();
+                        self.release_title_auto_value = title;
+                        self.latest_error = None;
+                        self.latest_note = Some(format!(
+                            "这个仓库最近发布的版本是 {}，已帮你把版本号改成 {}，并按上次发布标题填好了发布标题。",
+                            summary.tag_name, next
+                        ));
+                    } else {
+                        let title_is_auto = self.release_title.trim().is_empty()
+                            || self.release_title == self.release_title_auto_value;
+                        if title_is_auto {
+                            if let Some(title) = release_title_from_previous(
+                                &summary.title,
+                                &summary.tag_name,
+                                self.release_tag.trim(),
+                            ) {
+                                self.release_title = title.clone();
+                                self.release_title_auto_value = title;
+                            }
+                        }
                     }
-                    self.latest_note = Some(
-                        "这个仓库还没有发布过 Release，可以先用 v1.0.0 发布第一版。".into(),
-                    );
                 }
-                Ok(Err(e)) => {
+                Ok((manual, Ok(None))) => {
                     self.latest_busy = false;
-                    self.latest_note = None;
-                    self.latest_error = Some(e);
+                    if manual {
+                        self.latest_error = None;
+                        if self.release_tag.trim().is_empty() {
+                            self.release_tag = "v1.0.0".into();
+                        }
+                        self.latest_note = Some(
+                            "这个仓库还没有发布过 Release，可以先用 v1.0.0 发布第一版。".into(),
+                        );
+                    }
+                }
+                Ok((manual, Err(e))) => {
+                    self.latest_busy = false;
+                    if manual {
+                        self.latest_note = None;
+                        self.latest_error = Some(e);
+                    }
                 }
                 Err(TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(80));
@@ -6225,6 +6330,7 @@ impl eframe::App for App {
                     // 重新扫描后停留在当前标签页；不自动跳转，让用户自己点标签
                     // 同一个本地文件夹重新扫描后，第 5 步的版本号、更新说明和安装包列表也要跟着刷新
                     self.prepare_release_fields(true);
+                    self.auto_title_fetch_wanted = true;
                 }
                 Ok(Err(e)) => {
                     self.scanning = false;
@@ -6428,7 +6534,10 @@ impl eframe::App for App {
                 self.release_status.clear();
                 self.release_url = None;
                 self.release_full_name = None;
+                self.latest_note = None;
+                self.latest_error = None;
                 self.prepare_release_fields(false);
+                self.auto_title_fetch_wanted = true;
                 // 进入第 5 步时自动读取一次账号里已有的仓库，列表出来就能直接选
                 if self.github_user.is_some()
                     && !self.token_input.trim().is_empty()
@@ -7844,6 +7953,146 @@ fn next_release_tag(tag: &str) -> String {
         return format!("{}{}", prefix, n + 1);
     }
     format!("{}{}.1", prefix, digits)
+}
+
+/// 参考上次 Release 的标题自动生成新标题：
+/// 去掉上次标题里的版本号，保留名称部分，再拼上这次的新版本号。
+/// 例如上次标题「GitHub一键发布 v0.29.5」、新版本「v0.30.0」
+/// → 「GitHub一键发布 v0.30.0」。
+/// 上次标题里没有可用的名称（比如标题本身就是「v0.29.5」）时返回 None，交给调用方用软件名兜底。
+fn release_title_from_previous(prev_title: &str, prev_tag: &str, new_tag: &str) -> Option<String> {
+    let base = previous_release_title_name(prev_title, prev_tag);
+    if base.is_empty() {
+        return None;
+    }
+    let tag = new_tag.trim();
+    if tag.is_empty() {
+        Some(base)
+    } else {
+        Some(format!("{} {}", base, tag))
+    }
+}
+
+fn previous_release_title_name(prev_title: &str, prev_tag: &str) -> String {
+    let mut base = prev_title.trim().to_string();
+    if base.is_empty() {
+        return String::new();
+    }
+    let tag = prev_tag.trim();
+    if !tag.is_empty() {
+        base = remove_text_ascii_ci(&base, tag);
+        let bare = tag.trim_start_matches(['v', 'V']).trim();
+        if !bare.is_empty() && !bare.eq_ignore_ascii_case(tag) {
+            base = remove_text_ascii_ci(&base, bare);
+        }
+    }
+    let base = strip_trailing_version_tokens(&base);
+    let mut out = String::new();
+    for ch in base.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | '—' | '–' | ':' | '：' | '·' | '/' | ',' | '，')
+    })
+    .to_string()
+}
+
+fn remove_text_ascii_ci(haystack: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let mut out = haystack.to_string();
+    loop {
+        let Some(pos) = find_ascii_ci(&out, needle) else {
+            break;
+        };
+        out.replace_range(pos..pos + needle.len(), "");
+    }
+    out
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    for i in 0..=hb.len() - nb.len() {
+        if !haystack.is_char_boundary(i) {
+            continue;
+        }
+        if hb[i..i + nb.len()]
+            .iter()
+            .zip(nb)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn strip_trailing_version_tokens(input: &str) -> String {
+    let mut s = input.trim().to_string();
+    loop {
+        let trimmed = s.trim_end_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '-' | '—' | '–' | ':' | '：' | '·' | '/' | '(' | ')' | '（' | '）' | ',' | '，'
+                )
+        });
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let start = trimmed
+            .char_indices()
+            .rev()
+            .find(|(_, c)| {
+                c.is_whitespace() || matches!(c, '·' | '/' | ':' | '：' | '(' | '（')
+            })
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        let last = &trimmed[start..];
+        if version_like_token(last) {
+            s = trimmed[..start].trim_end().to_string();
+        } else {
+            return trimmed.to_string();
+        }
+    }
+}
+
+fn version_like_token(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】' | ',' | '，' | '.' | '。'
+            )
+    });
+    let t = t.trim_start_matches(['v', 'V']);
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    let mut has_dot = false;
+    for c in chars {
+        if c == '.' {
+            has_dot = true;
+        } else if !(c.is_ascii_digit() || c.is_ascii_alphabetic() || matches!(c, '-' | '+' | '_')) {
+            return false;
+        }
+    }
+    has_dot
 }
 
 /// 旧版还没保存过仓库记录时，用文件夹名推测仓库名（例如 OneClick App Switch → oneclick-app-switch）
@@ -9721,6 +9970,39 @@ mod tests {
         assert_eq!(shorten_account_name("123456", 6), "123456");
         assert_eq!(shorten_account_name("1234567", 6), "123456...");
         assert_eq!(shorten_account_name("中文名字超过六个字符", 6), "中文名字超过...");
+    }
+
+    #[test]
+    fn release_title_follows_previous_release_name() {
+        assert_eq!(
+            release_title_from_previous("GitHub一键发布 v0.29.5", "v0.29.5", "v0.30.0").as_deref(),
+            Some("GitHub一键发布 v0.30.0")
+        );
+        assert_eq!(
+            release_title_from_previous("我的软件 0.29.5", "v0.29.5", "v0.30.0").as_deref(),
+            Some("我的软件 v0.30.0")
+        );
+        assert_eq!(
+            release_title_from_previous("自定义 名称 V0.29.5", "v0.29.5", "v0.29.6").as_deref(),
+            Some("自定义 名称 v0.29.6")
+        );
+        // 上次标题没有版本号：保留原标题名称再拼新版本号
+        assert_eq!(
+            release_title_from_previous("GitHub一键发布", "v0.29.5", "v0.30.0").as_deref(),
+            Some("GitHub一键发布 v0.30.0")
+        );
+        // 上次标题带额外文字：只去掉版本号，其他保留
+        assert_eq!(
+            release_title_from_previous("GitHub一键发布 v0.29.5 正式版", "v0.29.5", "v0.30.0")
+                .as_deref(),
+            Some("GitHub一键发布 正式版 v0.30.0")
+        );
+        // 上次标题只有版本号，没有可参考的名称
+        assert_eq!(
+            release_title_from_previous("v0.29.5", "v0.29.5", "v0.30.0"),
+            None
+        );
+        assert_eq!(release_title_from_previous("", "v0.29.5", "v0.30.0"), None);
     }
 
     #[test]

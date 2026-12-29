@@ -1706,8 +1706,17 @@ pub fn validate_release_tag(raw: &str) -> Result<String, String> {
     Ok(tag.to_string())
 }
 
-/// 读取仓库最近一次正式发布的版本标签；还没发布过 Release 时返回 None
-pub fn latest_release_tag(token: &str, repo_full_name: &str) -> Result<Option<String>, String> {
+#[derive(Clone, Debug)]
+pub struct LatestReleaseSummary {
+    pub tag_name: String,
+    pub title: String,
+}
+
+/// 读取仓库最近一次正式 Release 的版本标签和发布标题
+pub fn latest_release_summary(
+    token: &str,
+    repo_full_name: &str,
+) -> Result<Option<LatestReleaseSummary>, String> {
     let url = format!(
         "{}/repos/{}/releases/latest",
         api_base(),
@@ -1715,14 +1724,24 @@ pub fn latest_release_tag(token: &str, repo_full_name: &str) -> Result<Option<St
     );
     let res = api_request("GET", &url, Some(token), None)?;
     match res.status {
-        200 => match json_get_string(&res.body, "tag_name") {
-            Some(t) if !t.trim().is_empty() => Ok(Some(t.trim().to_string())),
-            _ => Ok(None),
-        },
+        200 => {
+            let Some(tag_name) = top_level_json_string(&res.body, "tag_name") else {
+                return Ok(None);
+            };
+            let tag_name = tag_name.trim().to_string();
+            if tag_name.is_empty() {
+                return Ok(None);
+            }
+            let title = top_level_json_string(&res.body, "name")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tag_name.clone());
+            Ok(Some(LatestReleaseSummary { tag_name, title }))
+        }
         404 => Ok(None),
         _ => Err(api_fail(res.status, &res.body, "读取最新 Release")),
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // 软件自身的版本更新：读取 Allezs/RepoPilot 的 Releases，并下载最新安装包
@@ -3046,7 +3065,7 @@ mod tests {
                     (
                         200,
                         "OK",
-                        r#"{"tag_name":"v1.0.0","html_url":"https://github.com/me/demo/releases/tag/v1.0.0"}"#
+                        r#"{"tag_name":"v1.0.0","name":"我的软件 v1.0.0","html_url":"https://github.com/me/demo/releases/tag/v1.0.0"}"#
                             .to_string(),
                     )
                 } else if first.starts_with("GET /repos/me/demo/contents?ref=main ") {
@@ -3145,8 +3164,9 @@ mod tests {
         assert_eq!(repos[0].description, "我的软件");
         assert_eq!(repos[1].full_name, "me/secret-app");
         assert!(repos[1].private);
-        let latest = latest_release_tag("ghp_test", "me/demo").unwrap();
-        assert_eq!(latest.as_deref(), Some("v1.0.0"));
+        let latest = latest_release_summary("ghp_test", "me/demo").unwrap();
+        assert_eq!(latest.as_ref().map(|r| r.tag_name.as_str()), Some("v1.0.0"));
+        assert_eq!(latest.as_ref().map(|r| r.title.as_str()), Some("我的软件 v1.0.0"));
         let dir = get_repo_dir("ghp_test", "me/demo", "", "main").unwrap();
         assert_eq!(dir.len(), 2);
         assert!(dir[0].is_dir);
