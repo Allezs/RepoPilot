@@ -1680,11 +1680,11 @@ pub fn get_repo_file(
     let encoding = json_get_string(&res.body, "encoding").unwrap_or_default();
     let b64 = json_get_string(&res.body, "content").unwrap_or_default();
     if encoding != "base64" || b64.trim().is_empty() {
-        return Err("这个文件超过 1MB 或者是二进制文件，不能在软件里直接当文字编辑；可以用「上传文件」覆盖替换它。".into());
+        return Err("这个文件超过 1MB 或者是二进制文件，不能在软件里直接当文字编辑；可以用「上传文件…」覆盖替换它。".into());
     }
     let bytes = base64_decode(&b64)?;
     let content = String::from_utf8(bytes).map_err(|_| {
-        "这是二进制文件（比如图片、exe），不能用文字编辑器修改；可以用「上传文件」覆盖替换它。".to_string()
+        "这是二进制文件（比如图片、exe），不能用文字编辑器修改；可以用「上传文件…」覆盖替换它。".to_string()
     })?;
     Ok(RepoFileContent {
         sha: json_get_string(&res.body, "sha").unwrap_or_default(),
@@ -1727,7 +1727,7 @@ pub fn put_repo_file(
     if res.status != 200 && res.status != 201 {
         let lower = res.body.to_lowercase();
         if res.status == 422 && lower.contains("sha wasn't supplied") {
-            return Err("仓库里已经有同名文件了，不能在「新建文件」里直接覆盖它。请返回文件列表，点那个文件的「编辑」修改，或者换一个新的文件名。".into());
+            return Err("仓库里已经有同名文件了，不能在这里直接覆盖它。请返回文件列表，点那个文件的「编辑」修改，或者换一个新的文件名。".into());
         }
         if res.status == 409
             || (res.status == 422

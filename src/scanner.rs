@@ -1382,7 +1382,7 @@ pub fn scan_with(root: &Path, marks: &Marks) -> Result<ScanReport, String> {
         warnings.push(Warning {
             level: WarnLevel::Info,
             title: "没有 LICENSE（开源许可证）".into(),
-            detail: "没有许可证时，公开仓库默认「保留所有权利」，别人不能合法地使用和修改你的代码。如果希望别人能自由使用，可以加一个 MIT 许可证。".into(),
+            detail: "没有许可证时，公开仓库默认「保留所有权利」，别人不能合法地使用和修改你的代码。如果希望别人能自由使用，可以加一个开源许可证（例如 GPL-3.0 或 MIT）；也可以点软件里的「一键生成缺失的模板文件」自动生成一份。".into(),
             path: String::new(),
         });
     }
@@ -1390,7 +1390,7 @@ pub fn scan_with(root: &Path, marks: &Marks) -> Result<ScanReport, String> {
         warnings.push(Warning {
             level: WarnLevel::Info,
             title: "这个文件夹已经是 Git 仓库".into(),
-            detail: "检测到文件夹里有 .git（以前用 Git 管理过）。发布时会沿用这个仓库的历史记录；如果里面以前提交过不该公开的东西，它们会跟着一起上传，请留意。".into(),
+            detail: "检测到文件夹里有 .git（以前用 Git 管理过）。软件不会上传 .git 目录里的历史记录，仍按本次「将上传」清单上传文件；如果想保留原有的提交历史，建议后续用 Git 命令推送到 GitHub。".into(),
             path: ".git".into(),
         });
     }

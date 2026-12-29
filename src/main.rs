@@ -152,6 +152,29 @@ fn format_bytes_short(bytes: u64) -> String {
     }
 }
 
+const DEFAULT_WINDOW_SIZE: [f32; 2] = [1040.0, 800.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [860.0, 640.0];
+const MAX_RESTORED_WINDOW_SIZE: [f32; 2] = [10000.0, 10000.0];
+
+/// 读取上次关闭时保存的窗口大小；没有记录或数值明显异常时回退到默认大小
+fn saved_or_default_window_size() -> [f32; 2] {
+    match store::load_window_size() {
+        Some((w, h)) => {
+            let size = [w as f32, h as f32];
+            if size[0] >= MIN_WINDOW_SIZE[0]
+                && size[1] >= MIN_WINDOW_SIZE[1]
+                && size[0] <= MAX_RESTORED_WINDOW_SIZE[0]
+                && size[1] <= MAX_RESTORED_WINDOW_SIZE[1]
+            {
+                size
+            } else {
+                DEFAULT_WINDOW_SIZE
+            }
+        }
+        None => DEFAULT_WINDOW_SIZE,
+    }
+}
+
 fn main() -> eframe::Result {
     // 命令行自检：github-publisher --scan <文件夹> （不打开窗口，直接打印扫描报告）
     let args: Vec<String> = std::env::args().collect();
@@ -191,9 +214,11 @@ fn main() -> eframe::Result {
         }
     }
 
+    // 恢复上次关闭时的窗口大小；没有记录或记录异常时使用默认大小
+    let window_size = saved_or_default_window_size();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1040.0, 800.0])
-        .with_min_inner_size([860.0, 640.0])
+        .with_inner_size(window_size)
+        .with_min_inner_size(MIN_WINDOW_SIZE)
         .with_title(APP_WINDOW_TITLE);
     // 窗口左上角和任务栏图标：用与 exe 相同的黑白蓝猫猫上传图标，避免使用 egui 默认图标
     if let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon_256.png")) {
@@ -215,7 +240,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
-            Ok(Box::new(App::new(initial)))
+            Ok(Box::new(App::new(initial, window_size)))
         }),
     )
 }
@@ -757,10 +782,18 @@ struct App {
     edit_compare_error: Option<String>,
     edit_compare_tx: Sender<CompareMsg>,
     edit_compare_rx: Receiver<CompareMsg>,
+    /// 进入编辑仓库页后，等待账号仓库列表读取完成时，是否要自动选中第一步最后扫描目录对应的仓库
+    edit_auto_select_pending: bool,
+    /// 当前窗口内尺寸（宽, 高），每一帧更新，退出时兜底保存
+    current_window_size: [f32; 2],
+    /// 最近一次已经写入本机配置的窗口内尺寸（用来判断是否需要再次保存）
+    saved_window_size: [f32; 2],
+    /// 最后一次保存窗口大小的时间（调整大小时做短暂节流）
+    window_size_saved_at: Instant,
 }
 
 impl App {
-    fn new(initial: Option<PathBuf>) -> Self {
+    fn new(initial: Option<PathBuf>, window_size: [f32; 2]) -> Self {
         let (tx, rx) = channel();
         // 启动参数带了文件夹就直接扫描它；没有带的话，读取上次扫描成功的文件夹，
         // 重启软件后自动再扫描一次（路径已经不存在时提示用户重新选择）。
@@ -918,6 +951,10 @@ impl App {
             edit_compare_error: None,
             edit_compare_tx,
             edit_compare_rx,
+            edit_auto_select_pending: false,
+            current_window_size: window_size,
+            saved_window_size: window_size,
+            window_size_saved_at: Instant::now(),
         }
     }
 
@@ -985,6 +1022,7 @@ impl App {
         self.edit_retry = None;
         self.edit_cancelled_note = None;
         self.edit_work_kind = EditWorkKind::Other;
+        self.edit_auto_select_pending = false;
         self.clear_edit_compare();
     }
 
@@ -996,6 +1034,65 @@ impl App {
         self.edit_new_selected.clear();
         self.edit_missing_selected.clear();
         self.edit_delete_missing_confirm = false;
+    }
+
+    /// 选中编辑页的某个仓库；仓库或分支变化（或还没读取目录）时清空旧状态并重新读取根目录文件。
+    fn select_edit_repo(&mut self, full_name: &str, branch: String, ctx: &egui::Context) {
+        let name = full_name
+            .split_once('/')
+            .map(|(_, n)| n)
+            .unwrap_or(full_name)
+            .trim();
+        if name.is_empty() {
+            return;
+        }
+        let branch = if branch.trim().is_empty() {
+            "main".to_string()
+        } else {
+            branch.trim().to_string()
+        };
+        if self.edit_repo_name.eq_ignore_ascii_case(name)
+            && self.edit_branch.eq_ignore_ascii_case(&branch)
+            && (self.edit_dir_loaded || self.edit_working)
+        {
+            return;
+        }
+        self.edit_repo_name = name.to_string();
+        self.edit_branch = branch;
+        self.edit_path.clear();
+        self.edit_entries.clear();
+        self.edit_dir_loaded = false;
+        self.edit_file = None;
+        self.edit_error = None;
+        self.edit_notice = None;
+        self.edit_notice_timer = None;
+        self.edit_delete_pending = None;
+        self.edit_new_name.clear();
+        self.edit_pending_upload = None;
+        self.edit_retry = None;
+        self.edit_cancelled_note = None;
+        self.clear_edit_compare();
+        self.start_load_edit_dir(ctx);
+        ctx.request_repaint();
+    }
+
+    /// 根据第一步最后一次扫描的本地文件夹，在账号仓库列表里找到对应仓库并自动选中。
+    /// 识别顺序与扫描完成时写识别文件的逻辑一致：识别文件 → 上传记录 → 文件夹/项目名匹配。
+    /// 返回是否成功找到并选中。
+    fn auto_select_edit_repo_for_scan(&mut self, ctx: &egui::Context) -> bool {
+        if !self.repos_loaded || self.repos_list.is_empty() {
+            return false;
+        }
+        let matched = self
+            .report
+            .as_ref()
+            .and_then(|rep| find_account_repo_for_report(rep, &self.repos_list));
+        if let Some((full, _url, branch)) = matched {
+            self.select_edit_repo(&full, branch, ctx);
+            true
+        } else {
+            false
+        }
     }
 
     /// 当前扫描的本地文件夹如果对应这个 GitHub 仓库，返回本地文件夹路径。
@@ -3022,7 +3119,7 @@ impl App {
         } else if !failed.is_empty() {
             self.set_template_notice(format!("模板生成失败：{}", failed.join("、")));
         } else {
-            self.set_template_notice("缺失的模板文件都已经存在，没有覆盖任何文件。".into());
+            self.set_template_notice("没有生成新的模板文件（可能文件已经存在），也没有覆盖任何现有文件。".into());
         }
     }
 
@@ -3203,6 +3300,48 @@ impl App {
         std::process::exit(0);
     }
 
+    /// 记住当前窗口大小：拖动调整大小时每 250ms 最多保存一次，关闭窗口时立即保存最终大小
+    fn remember_window_size(&mut self, ctx: &egui::Context) {
+        let Some((w, h)) = ctx.input(|i| {
+            i.viewport()
+                .inner_rect
+                .map(|rect| (rect.width(), rect.height()))
+        }) else {
+            return;
+        };
+        if !w.is_finite()
+            || !h.is_finite()
+            || w < MIN_WINDOW_SIZE[0]
+            || h < MIN_WINDOW_SIZE[1]
+            || w > MAX_RESTORED_WINDOW_SIZE[0]
+            || h > MAX_RESTORED_WINDOW_SIZE[1]
+        {
+            return;
+        }
+        self.current_window_size = [w, h];
+        let changed = (w - self.saved_window_size[0]).abs() >= 1.0
+            || (h - self.saved_window_size[1]).abs() >= 1.0;
+        if !changed {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.window_size_saved_at);
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing || elapsed >= Duration::from_millis(250) {
+            self.save_window_size_now(now);
+        } else {
+            // 拖动结束后即使不再移动鼠标，也会再刷新一帧把最终尺寸写进去
+            ctx.request_repaint_after(Duration::from_millis(250) - elapsed);
+        }
+    }
+
+    fn save_window_size_now(&mut self, now: Instant) {
+        let size = self.current_window_size;
+        self.saved_window_size = size;
+        self.window_size_saved_at = now;
+        let _ = store::save_window_size(size[0].round() as u32, size[1].round() as u32);
+    }
+
     fn auto_hide_notices(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let mut map = std::mem::take(&mut self.notice_deadlines);
@@ -3352,7 +3491,7 @@ impl App {
             });
             ui.add_space(2.0);
             ui.label(
-                RichText::new("也可以直接把文件夹拖进窗口 · 扫描只读取文件列表和文本内容，不会改动你的任何文件")
+                RichText::new("也可以直接把文件夹拖进窗口 · 扫描只读取文件列表和文本内容，不会改动或删除你的源码；认出对应的 GitHub 仓库后，会在文件夹里保存一个仓库识别文件（不会上传）")
                     .size(12.0)
                     .color(TEXT_SUB),
             );
@@ -3361,7 +3500,7 @@ impl App {
 
     /// 第 3 步：登录 GitHub（粘贴个人访问令牌，软件验证后保存在本机）
     fn draw_login_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        const TOKEN_URL: &str = "https://github.com/settings/tokens/new?scopes=repo&description=GitHub%20Publisher";
+        const TOKEN_URL: &str = "https://github.com/settings/tokens/new?scopes=repo&description=RepoPilot";
         let mut do_verify = false;
         let mut do_logout = false;
         let mut open_url: Option<String> = None;
@@ -3404,7 +3543,7 @@ impl App {
                         notice_frame(AMBER_SOFT, AMBER_BORDER).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
-                                RichText::new("这个令牌没有勾选 repo（仓库）权限，下一步创建仓库和上传文件时会失败。建议点「退出登录」，重新生成令牌并勾选 repo。")
+                                RichText::new("这个令牌没有勾选 repo（仓库）权限，下一步创建仓库和上传文件时可能会失败。建议点「退出登录」，重新生成令牌并勾选 repo。")
                                     .size(13.0)
                                     .color(AMBER),
                             );
@@ -3413,7 +3552,7 @@ impl App {
                 }
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("下一步：点右下角「下一步：创建仓库并上传 →」，填写仓库名即可一键创建仓库并上传文件。也可以点左下角「返回确认清单」继续调整要上传的文件。")
+                    RichText::new("下一步：点「下一步：创建仓库并上传 →」，填写仓库名即可一键创建仓库并上传文件。也可以点「返回确认清单」继续调整要上传的文件。")
                         .size(13.5)
                         .color(TEXT_MAIN),
                 );
@@ -3425,7 +3564,7 @@ impl App {
                         .color(TEXT_MAIN),
                 );
                 ui.label(
-                    RichText::new("软件需要你的授权，才能替你创建仓库、上传文件。授权用的是 GitHub 的「个人访问令牌」，只保存在这台电脑上，不会发给别人，也不会写进你的软件文件夹。")
+                    RichText::new("软件需要你的授权，才能替你创建仓库、上传文件。授权用的是 GitHub 的「个人访问令牌」：令牌会加密保存在这台电脑上，只用来向 GitHub 发起授权请求，不会写进你的软件文件夹，也不会随源码上传。")
                         .size(13.0)
                         .color(TEXT_SUB),
                 );
@@ -3443,7 +3582,7 @@ impl App {
                         "1. 点下面蓝色按钮，浏览器会打开 GitHub 的「新建令牌」页面（没登录 GitHub 的话先登录）。",
                         "2. 「Expiration / 到期时间」建议选 90 days（90 天）：到期后软件会提示重新生成；如果嫌麻烦，也可以选「No expiration / 永不过期」（页面有这一项的话）。",
                         "3. 页面往下滑，确认「Select scopes / 选择权限」里勾上了 repo（仓库）；其他不用勾。",
-                        "4. 滑到最下面，点绿色按钮「Generate token」；复制生成的令牌（通常以 ghp_ 开头），回到这里粘贴，再点「验证并登录」。",
+                        "4. 滑到最下面，点绿色按钮「Generate token」；复制生成的令牌（通常以 ghp_ 或 github_pat_ 开头），回到这里粘贴，再点「验证并登录」。",
                     ] {
                         ui.label(RichText::new(t).size(13.0).color(TEXT_MAIN));
                     }
@@ -3554,7 +3693,7 @@ impl App {
                 ui.label(RichText::new("还没有登录 GitHub").size(15.0).strong().color(TEXT_MAIN));
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("发布前需要先登录 GitHub。请点左下角「← 返回登录」，登录成功后再点「下一步：创建仓库并上传」。")
+                    RichText::new("发布前需要先登录 GitHub。请点「← 返回登录」，登录成功后再点「下一步：创建仓库并上传」。")
                         .size(13.5)
                         .color(TEXT_SUB),
                 );
@@ -3629,7 +3768,11 @@ impl App {
                 });
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("打开仓库地址就能看到你上传的文件和自动生成的 .gitignore。想改仓库信息或删掉重来，可以到 GitHub 仓库的 Settings 里操作。")
+                    RichText::new(if has_gi {
+                        "打开仓库地址就能看到你上传的文件和原有的 .gitignore。想改仓库信息或删掉重来，可以到 GitHub 仓库的 Settings 里操作。"
+                    } else {
+                        "打开仓库地址就能看到你上传的文件和自动生成的 .gitignore。想改仓库信息或删掉重来，可以到 GitHub 仓库的 Settings 里操作。"
+                    })
                         .size(13.0)
                         .color(TEXT_SUB),
                 );
@@ -3650,7 +3793,7 @@ impl App {
             );
             ui.label(
                 RichText::new(format!(
-                    "会在你的 GitHub 账号「{}」下新建一个仓库，并把「将上传」里的文件一次上传上去。上传只读取文件，不会修改或删除你电脑里的内容。",
+                    "会在你的 GitHub 账号「{}」下新建一个仓库，并把「将上传」里的文件一次上传上去。上传只读取文件，不会改动或删除你的源码；上传完成后会在文件夹里保存一个仓库识别文件（不会上传）。",
                     user
                 ))
                 .size(13.0)
@@ -3672,7 +3815,7 @@ impl App {
                 if opt_n > 0 {
                     ui.label(
                         RichText::new(format!(
-                            "「可上传」里的 {} 个文件不会上传。要一起上传，请先回到确认清单，把它们点「上传」加入「将上传」。",
+                            "「可上传」里的 {} 个文件不会上传。要一起上传，请先回到确认清单，点它们右边的「上传」加入「将上传」。",
                             opt_n
                         ))
                         .size(12.0)
@@ -3700,7 +3843,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        RichText::new("正在发布，请不要关闭软件……")
+                        RichText::new("正在创建仓库并上传，请不要关闭软件……")
                             .size(14.5)
                             .strong()
                             .color(TEXT_MAIN),
@@ -3789,7 +3932,7 @@ impl App {
             if let Some(c) = &self.publish_cancel {
                 c.store(true, Ordering::Relaxed);
             }
-            self.publish_status = "正在取消…（当前文件传完就停止）".into();
+            self.publish_status = "正在取消…（正在上传的文件结束后停止）".into();
         }
         if do_publish {
             self.start_publish(ctx);
@@ -4076,7 +4219,7 @@ impl App {
                 );
             } else if self.repos_loaded && repo_list.is_empty() {
                 ui.label(
-                    RichText::new("这个 GitHub 账号下还没有仓库。请先完成第 4 步创建仓库并上传源码。")
+                    RichText::new("这个 GitHub 账号下还没有仓库。请先完成第 4 步创建仓库并上传源码，或者先到 GitHub 网页创建仓库，再把仓库名填到上面的输入框。")
                         .size(12.0)
                         .color(TEXT_SUB),
                 );
@@ -4153,7 +4296,12 @@ impl App {
                     );
                 });
             ui.label(
-                RichText::new("说明：这里会自动读取本地扫描的软件文件夹根目录里的「更新日志.txt / CHANGELOG.md / CHANGELOG.txt / 更新记录.txt」，只截取当前版本号对应的那一段（超过 3000 字会截断）。没有扫描本地文件夹时默认填入「发布 v1.0.0 版本」；上面的版本号改了之后，这段说明不会自动跟着变，需要的话可以直接在这里改。")
+                RichText::new("说明：软件会自动读取扫描文件夹根目录里的「更新日志.txt / CHANGELOG.md / CHANGELOG.txt / 更新记录.txt」，只截取当前版本号对应的一段（超过 3000 字会截断）。")
+                    .size(12.0)
+                    .color(TEXT_SUB),
+            );
+            ui.label(
+                RichText::new("没有扫描本地文件夹时，默认填入「发布 v1.0.0 版本」；修改上面的版本号后，这段说明不会自动跟着变，需要的话请在输入框里手动修改。")
                     .size(12.0)
                     .color(TEXT_SUB),
             );
@@ -4182,7 +4330,7 @@ impl App {
                 if self.report.is_some() {
                     ui.label(
                         RichText::new(format!(
-                            "已从「已跳过」里自动找到 {} 个",
+                            "已从「已跳过」里自动找到 {} 个安装包候选",
                             candidates.len()
                         ))
                         .size(12.0)
@@ -4388,7 +4536,7 @@ impl App {
             if let Some(c) = &self.release_cancel {
                 c.store(true, Ordering::Relaxed);
             }
-            self.release_status = "正在取消…（当前安装包传完就停止）".into();
+            self.release_status = "正在取消…（当前安装包上传结束后停止）".into();
         }
         if do_release {
             self.start_release(ctx);
@@ -4458,7 +4606,7 @@ impl App {
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("要查看和编辑自己 GitHub 仓库里的文件，需要先登录。请点左下角「← 返回登录」，登录成功后再回来点「编辑仓库文件…」；不需要重新扫描或上传整个软件。")
+                    RichText::new("要查看和编辑自己 GitHub 仓库里的文件，需要先登录。请先点「← 返回登录」，登录成功后再回来点「编辑仓库文件…」；不需要重新扫描或上传整个软件。")
                         .size(13.5)
                         .color(TEXT_SUB),
                 );
@@ -4587,11 +4735,16 @@ impl App {
             );
             ui.label(
                 RichText::new(format!(
-                    "下面列出你的 GitHub 账号「{}」里的仓库。选中一个仓库后，会显示仓库里的文件和文件夹；点文本文件即可修改，也可以新建文件夹、上传文件或文件夹、删除文件或文件夹。",
+                    "下面列出你的 GitHub 账号「{}」里的仓库。进入本页时会自动选中第 1 步最后扫描的文件夹对应的仓库，也可以手动换一个。",
                     user
                 ))
                 .size(13.0)
                 .color(TEXT_SUB),
+            );
+            ui.label(
+                RichText::new("选中仓库后会显示里面的文件和文件夹：点文本文件即可修改，也可以新建文件夹、上传文件或文件夹、删除文件或文件夹。")
+                    .size(13.0)
+                    .color(TEXT_SUB),
             );
             ui.add_space(6.0);
 
@@ -4660,6 +4813,7 @@ impl App {
                             }
                         });
                     if let Some(full) = picked_full {
+                        self.edit_auto_select_pending = false;
                         if let Some((_, n)) = full.split_once('/') {
                             self.edit_repo_name = n.to_string();
                         }
@@ -4779,7 +4933,7 @@ impl App {
                         primary_button("主动扫描对比", 132.0),
                     )
                     .on_hover_text(
-                        "重新扫描本地文件夹并对比仓库里的同名文件：找出本地更新时间更新、仓库里还是旧版本的文件（包括子文件夹里的）",
+                        "重新扫描本地文件夹并对比仓库里的同名文件：找出本地修改时间较新、仓库里还是旧版本的文件（包括子文件夹里的）",
                     )
                     .clicked()
                 {
@@ -4828,7 +4982,17 @@ impl App {
                 ui.label(RichText::new(upload_dir).size(12.0).color(TEXT_SUB));
             });
             ui.label(
-                RichText::new("提示：新建文件夹的路径从仓库根目录算起；GitHub 仓库不能保存空文件夹，新建时会自动在里面放一个 .gitkeep 占位文件。上传文件或文件夹时，目标在当前文件夹里；上传前会先检查有没有同名文件，确认后才会覆盖（上传文件夹会保留里面的子文件夹结构，.git 目录会自动跳过）；上传/删除过程中会显示进度，可以点「取消上传 / 取消删除」。二进制文件（exe、图片等）请用上传替换。")
+                RichText::new("提示：新建文件夹的路径从仓库根目录算起；GitHub 仓库不能保存空文件夹，新建时会自动在里面放一个 .gitkeep 占位文件。")
+                    .size(12.0)
+                    .color(TEXT_SUB),
+            );
+            ui.label(
+                RichText::new("上传文件或文件夹时，目标会放在当前文件夹里；如果仓库里已有同名文件，会先让你确认再覆盖（上传文件夹会保留子文件夹结构，并自动跳过 .git）。")
+                    .size(12.0)
+                    .color(TEXT_SUB),
+            );
+            ui.label(
+                RichText::new("上传和删除时都会显示进度，可以随时点「取消上传 / 取消删除」。exe、图片等二进制文件不能直接编辑，请用「上传文件…」替换。")
                     .size(12.0)
                     .color(TEXT_SUB),
             );
@@ -4940,7 +5104,7 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(format!(
-                                "对比完成：整个仓库发现 {} 个本地更新的同名文件，仓库里还是旧文件。",
+                                "对比完成：整个仓库发现 {} 个本地已更新的同名文件，仓库里还是旧版本。",
                                 total_updates
                             ))
                             .size(13.5)
@@ -4949,7 +5113,7 @@ impl App {
                         );
                         ui.label(
                             RichText::new(format!(
-                                "当前文件夹：{} 个文件直接有更新，{} 个子文件夹里面有更新文件（子文件夹里的更新也已经一起扫描出来，并包含在一键替换里）。",
+                                "当前文件夹中有 {} 个文件、{} 个子文件夹含更新的文件；子文件夹里的更新也已经一起扫描出来，并包含在「一键替换全部本地新文件」里。",
                                 current_file_count, current_dir_count
                             ))
                             .size(12.0)
@@ -5102,7 +5266,7 @@ impl App {
                                     ),
                                 )
                                 .on_hover_text(
-                                    "只把勾选的本地新文件上传添加到 GitHub 仓库；没有勾选的文件不会上传，也不会修改或删除仓库里已有的文件",
+                                    "只把勾选的本地新文件上传并添加到 GitHub 仓库；没有勾选的文件不会上传，也不会修改或删除仓库里已有的文件",
                                 )
                                 .clicked()
                             {
@@ -5316,7 +5480,7 @@ impl App {
                         }
                     } else if self.edit_cancel_requested {
                         ui.label(
-                            RichText::new("正在取消：当前文件处理完就停止…")
+                            RichText::new("正在取消：当前操作完成后停止…")
                                 .size(13.0)
                                 .color(AMBER),
                         );
@@ -5367,7 +5531,7 @@ impl App {
                                         .unwrap_or(false)
                                     {
                                         update_chip(ui, "本地有更新").on_hover_text(
-                                            "这个文件夹里有本地更新的同名文件，点「进入 →」进去后可以查看并替换",
+                                            "这个文件夹里有本地更新的同名文件，可以点上方「一键替换全部本地新文件」一起替换",
                                         );
                                     }
                                     if compare_view
@@ -5425,7 +5589,7 @@ impl App {
                                         .and_then(|c| c.updated_files.get(&e.path.to_lowercase()))
                                     {
                                         update_chip(ui, "本地有更新").on_hover_text(format!(
-                                            "本地文件修改时间：{}\n仓库里这个文件的最后提交时间：{}\n本地文件更新，可以点上面「一键替换为本地新文件」把仓库里的旧文件换成它",
+                                            "本地文件修改时间：{}\n仓库里这个文件的最后提交时间：{}\n本地文件更新，可以点上方「一键替换全部本地新文件」把仓库里的旧文件换成它",
                                             format_unix_time_beijing(up.local_mtime),
                                             format_unix_time_beijing(up.repo_mtime)
                                         ));
@@ -5609,6 +5773,8 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // 记住窗口大小：尺寸变化后节流写入本机配置，关闭时保存最终大小
+        self.remember_window_size(&ctx);
         // 启动时在后台检查 GitHub Releases 是否有新版本，并接收检查 / 下载进度
         if !self.update_check_started {
             self.start_update_check(&ctx);
@@ -5960,23 +6126,13 @@ impl eframe::App for App {
                             );
                         }
                     }
-                    if self.page == Page::RepoEdit && self.edit_repo_name.trim().is_empty() {
-                        if let Some((full, _url, branch)) = matched {
-                            if let Some((_, n)) = full.split_once('/') {
-                                self.edit_repo_name = n.to_string();
-                                self.edit_branch = branch;
-                                self.edit_path.clear();
-                                self.edit_entries.clear();
-                                self.edit_dir_loaded = false;
-                                self.edit_file = None;
-                                self.edit_error = None;
-                                self.edit_notice = None;
-                                self.edit_retry = None;
-                                self.edit_pending_upload = None;
-                                self.edit_cancelled_note = None;
-                                self.clear_edit_compare();
-                                self.start_load_edit_dir(&ctx);
-                                ctx.request_repaint();
+                    if self.page == Page::RepoEdit {
+                        let should_select = self.edit_auto_select_pending
+                            || self.edit_repo_name.trim().is_empty();
+                        self.edit_auto_select_pending = false;
+                        if should_select {
+                            if let Some((full, _url, branch)) = matched {
+                                self.select_edit_repo(&full, branch, &ctx);
                             }
                         }
                     }
@@ -6327,6 +6483,19 @@ impl eframe::App for App {
                             );
                         }
                     }
+                    // 如果用户正在编辑仓库页，重新扫描了第一步的文件夹，也立即自动切换到新扫描目录对应的仓库
+                    if self.page == Page::RepoEdit {
+                        self.edit_auto_select_pending = true;
+                        if self.repos_loaded {
+                            self.auto_select_edit_repo_for_scan(&ctx);
+                            self.edit_auto_select_pending = false;
+                        } else if self.github_user.is_some()
+                            && !self.token_input.trim().is_empty()
+                            && !self.repos_loading
+                        {
+                            self.start_fetch_repos(&ctx);
+                        }
+                    }
                     // 重新扫描后停留在当前标签页；不自动跳转，让用户自己点标签
                     // 同一个本地文件夹重新扫描后，第 5 步的版本号、更新说明和安装包列表也要跟着刷新
                     self.prepare_release_fields(true);
@@ -6367,7 +6536,7 @@ impl eframe::App for App {
                     let text = match self.page {
                         Page::Checklist => match &self.report {
                             Some(r) => format!(
-                                "共扫描 {} 个文件   ·   下一步：登录 GitHub（第 3 步）",
+                                "共扫描 {} 个文件   ·   确认清单后，下一步：登录 GitHub（第 3 步）",
                                 r.total_files()
                             ),
                             None => "下一步：先扫描要发布的软件文件夹".to_string(),
@@ -6550,44 +6719,81 @@ impl eframe::App for App {
             if p == Page::RepoEdit {
                 self.edit_error = None;
                 self.edit_delete_pending = None;
-                // 如果扫描的本地文件夹之前上传到过某个仓库，进入编辑页就自动选中它并读取文件，
-                // 这样会自动和本地文件夹里的同名文件对比更新时间。
+                // 进入编辑仓库页时，自动选中第一步最后一次扫描的目录对应的仓库：
+                // 1）仓库列表已经加载过（例如去过第 5 步）时，直接用当前扫描的本地文件夹匹配并选中；
+                // 2）仓库列表还没加载时，先保留上传记录兜底并后台读取列表，列表回来后自动选中扫描目录对应的仓库。
+                self.edit_auto_select_pending = true;
                 let mut auto_load_edit = false;
-                if self.edit_repo_name.trim().is_empty() {
-                    let saved = self
-                        .report
-                        .as_ref()
-                        .and_then(|rep| store::load_repo(&rep.root));
-                    if let Some(saved) = saved {
-                        if let Some((_, name)) = saved.full_name.split_once('/') {
-                            if !name.trim().is_empty() {
-                                self.edit_repo_name = name.trim().to_string();
-                                self.edit_branch = if saved.default_branch.trim().is_empty() {
-                                    "main".to_string()
-                                } else {
-                                    saved.default_branch.clone()
-                                };
-                                self.edit_path.clear();
-                                self.edit_entries.clear();
-                                self.edit_dir_loaded = false;
-                                self.edit_file = None;
-                                self.edit_notice = None;
-                                self.edit_retry = None;
-                                self.edit_pending_upload = None;
-                                self.edit_cancelled_note = None;
-                                self.clear_edit_compare();
-                                auto_load_edit = true;
+                if self.repos_loaded {
+                    if self.auto_select_edit_repo_for_scan(&ctx) {
+                        self.edit_auto_select_pending = false;
+                    } else {
+                        self.edit_auto_select_pending = false;
+                        if self.edit_repo_name.trim().is_empty() {
+                            let saved = self
+                                .report
+                                .as_ref()
+                                .and_then(|rep| store::load_repo(&rep.root));
+                            if let Some(saved) = saved {
+                                if let Some((_, name)) = saved.full_name.split_once('/') {
+                                    if !name.trim().is_empty() {
+                                        self.edit_repo_name = name.trim().to_string();
+                                        self.edit_branch = if saved.default_branch.trim().is_empty() {
+                                            "main".to_string()
+                                        } else {
+                                            saved.default_branch.clone()
+                                        };
+                                        self.edit_path.clear();
+                                        self.edit_entries.clear();
+                                        self.edit_dir_loaded = false;
+                                        self.edit_file = None;
+                                        self.edit_notice = None;
+                                        self.edit_retry = None;
+                                        self.edit_pending_upload = None;
+                                        self.edit_cancelled_note = None;
+                                        self.clear_edit_compare();
+                                        auto_load_edit = true;
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                // 进入编辑页时自动读取一次账号仓库；不会要求先扫描本地文件夹
-                if self.github_user.is_some()
-                    && !self.token_input.trim().is_empty()
-                    && !self.repos_loaded
-                    && !self.repos_loading
-                {
-                    self.start_fetch_repos(&ctx);
+                } else {
+                    if self.edit_repo_name.trim().is_empty() {
+                        let saved = self
+                            .report
+                            .as_ref()
+                            .and_then(|rep| store::load_repo(&rep.root));
+                        if let Some(saved) = saved {
+                            if let Some((_, name)) = saved.full_name.split_once('/') {
+                                if !name.trim().is_empty() {
+                                    self.edit_repo_name = name.trim().to_string();
+                                    self.edit_branch = if saved.default_branch.trim().is_empty() {
+                                        "main".to_string()
+                                    } else {
+                                        saved.default_branch.clone()
+                                    };
+                                    self.edit_path.clear();
+                                    self.edit_entries.clear();
+                                    self.edit_dir_loaded = false;
+                                    self.edit_file = None;
+                                    self.edit_notice = None;
+                                    self.edit_retry = None;
+                                    self.edit_pending_upload = None;
+                                    self.edit_cancelled_note = None;
+                                    self.clear_edit_compare();
+                                    auto_load_edit = true;
+                                }
+                            }
+                        }
+                    }
+                    // 进入编辑页时自动读取一次账号仓库；不会要求先扫描本地文件夹
+                    if self.github_user.is_some()
+                        && !self.token_input.trim().is_empty()
+                        && !self.repos_loading
+                    {
+                        self.start_fetch_repos(&ctx);
+                    }
                 }
                 self.page = Page::RepoEdit;
                 if auto_load_edit {
@@ -6775,7 +6981,7 @@ impl eframe::App for App {
                             );
                             ui.add_space(2.0);
                             ui.label(
-                                RichText::new(format!("版本 {}", env!("CARGO_PKG_VERSION")))
+                                RichText::new(format!("版本 {} · RepoPilot", env!("CARGO_PKG_VERSION")))
                                     .size(12.5)
                                     .strong()
                                     .color(ACCENT),
@@ -6787,7 +6993,7 @@ impl eframe::App for App {
                                     .color(TEXT_MAIN),
                             );
                             ui.label(
-                                RichText::new("扫描确认 → 登录 → 创建仓库上传 → 发布Release")
+                                RichText::new("扫描 → 确认清单 → 登录 → 上传源码 → 发布Release")
                                     .size(12.0)
                                     .color(TEXT_SUB),
                             );
@@ -6809,8 +7015,9 @@ impl eframe::App for App {
                         "支持导入 AI 上传清单，也可以一键生成缺失的 README / LICENSE / .gitignore 模板",
                         "直接编辑已有仓库里的文件：查看、修改、上传、删除、新建文件夹",
                         "对比本地文件夹和仓库：一键替换本地更新的文件、添加本地新文件、删除仓库里多余的旧文件",
-                        "启动时自动检查 GitHub Releases：有新版本时底部「软件介绍」按钮会变成跳动的「发现更新」，可在线下载并一键安装重启",
+                        "启动时自动检查 GitHub Releases：有新版本时主界面底部「软件介绍」按钮会变成跳动的「发现更新」，可在线下载并一键安装重启",
                         "软件只允许运行一个实例：再次打开会直接唤醒已经打开的旧窗口",
+                        "会记住窗口大小：关闭时自动保存，下次打开恢复成上次关闭时的大小",
                         "登录令牌用 Windows 加密保存在本机；上传、替换、删除前都会确认，并支持进度与取消",
                     ] {
                         ui.label(
@@ -6824,7 +7031,7 @@ impl eframe::App for App {
                     notice_frame(ACCENT_SOFT, ACCENT_BORDER).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("扫描只读取文件列表和文本内容，不会修改你的本地文件；上传、替换和删除操作都需要你确认后才会执行。")
+                            RichText::new("扫描只读取文件列表和文本内容，不会改动或删除你的源码；认出对应仓库后会在文件夹根目录保存一个仓库识别文件（不会上传）。上传、替换和删除前都会先提示，确认后才会执行。")
                                 .size(12.0)
                                 .color(TEXT_SUB),
                         );
@@ -6914,7 +7121,7 @@ impl eframe::App for App {
                                 ui.add_space(2.0);
                                 ui.label(
                                     RichText::new(format!(
-                                        "RepoPilot 有新版本可以更新（{}）",
+                                        "GitHub 一键发布（RepoPilot）有新版本可以更新（{}）",
                                         info.tag_name
                                     ))
                                     .size(12.8)
@@ -7185,7 +7392,7 @@ impl eframe::App for App {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(format!(
-                                "下载来源：GitHub Releases（{}） · 下载完成后会校验文件大小和 SHA-256",
+                                "下载来源：GitHub Releases（{}） · 下载完成后会校验文件大小和 SHA-256（如果 GitHub 提供了摘要）",
                                 github::APP_UPDATE_REPO
                             ))
                             .size(11.5)
@@ -7326,7 +7533,7 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                     if self.notice_ai_copied {
                         ui.label(
-                            RichText::new("✓ 已复制到剪贴板，去粘贴给 AI 智能体吧。")
+                            RichText::new("✓ 已复制到剪贴板，可以粘贴给 AI 智能体了。")
                                 .size(12.5)
                                 .strong()
                                 .color(GREEN_STRONG),
@@ -7386,6 +7593,16 @@ impl eframe::App for App {
 
         if !actions.is_empty() {
             self.apply_actions(actions, &ctx);
+        }
+    }
+
+    /// 关闭窗口时兜底保存最终大小，确保下次打开和上次关闭时一致
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let cur = self.current_window_size;
+        if (cur[0] - self.saved_window_size[0]).abs() >= 1.0
+            || (cur[1] - self.saved_window_size[1]).abs() >= 1.0
+        {
+            let _ = store::save_window_size(cur[0].round() as u32, cur[1].round() as u32);
         }
     }
 }
@@ -7634,7 +7851,7 @@ fn draw_header(
     let (title, subtitle) = match page {
         Page::Checklist => (
             "第 1、2 步：选择文件夹、确认上传清单",
-            "给不懂 Git 的中文发布向导：扫描 → 确认清单 → 登录 → 发布，一步一步来",
+            "给不懂 Git 的中文发布向导：扫描 → 确认清单 → 登录 → 上传源码 → 发布Release",
         ),
         Page::Login => (
             "第 3 步：登录 GitHub",
@@ -7855,11 +8072,11 @@ fn draw_intro_card(ui: &mut egui::Ui) {
             ),
             (
                 "② 确认清单",
-                "软件自动把核心文件（README、LICENSE、项目清单）标成「必须上传」放进「将上传」；其余文件只是「可上传」候选，不会自动上传。不知道还该传哪些？点「导入 AI 清单…」，把 AI 整理好的清单导进来即可。",
+                "软件自动把核心文件（README、LICENSE、项目清单）标成「必须上传」放进「将上传」；其余可上传的文件只是候选，不会自动上传。不知道还该传哪些？点「导入 AI 清单…」，把 AI 整理好的清单导进来即可。",
             ),
             (
                 "③ 登录 GitHub",
-                "确认无误后点右下角「下一步：登录 GitHub」，粘贴一次令牌登录；令牌用 Windows 加密保存在本机。",
+                "确认无误后点「下一步：登录 GitHub」，粘贴一次令牌登录；令牌用 Windows 加密保存在本机。",
             ),
             (
                 "④ 上传",
@@ -7867,7 +8084,7 @@ fn draw_intro_card(ui: &mut egui::Ui) {
             ),
             (
                 "⑤ 发布Release",
-                "源码上传成功后会看到「下一步：发布Release（第 5 步）」。已经上传过源码的，也可以在软件主界面点「直接去第 5 步：发布Release」，不用重新上传；填好版本号，勾选 exe 等安装包，就能生成 Release 给用户下载。",
+                "源码上传成功后会看到「下一步：发布Release（第 5 步）」。已经上传过源码的，也可以在软件主界面点「直接去第 5 步：发布Release」，不用重新上传；填好版本号，勾选自动找到的安装包（或点「选择安装包文件…」手动选择），就能生成 Release 给用户下载。",
             ),
         ];
         for (n, t) in steps {
@@ -7878,7 +8095,7 @@ fn draw_intro_card(ui: &mut egui::Ui) {
         }
         ui.add_space(4.0);
         ui.label(
-            RichText::new("现在已完成①扫描、②确认清单、③登录、④创建仓库并上传、⑤发布Release。扫描只读取文件名、大小和文本内容，不会修改或删除你的任何文件；你的标记保存在本机，下次扫描同一个文件夹时还记得。")
+            RichText::new("整个流程一共 5 步：①扫描 → ②确认清单 → ③登录 → ④创建仓库并上传 → ⑤发布Release。扫描只读取文件名、大小和文本内容，不会修改或删除你的源码；认出对应的 GitHub 仓库后，会在文件夹根目录保存一个仓库识别文件（不会上传）。你的标记保存在本机，下次扫描同一个文件夹时还会记得。")
                 .size(12.5)
                 .color(TEXT_SUB),
         );
@@ -9138,8 +9355,14 @@ fn draw_optional_list(ui: &mut egui::Ui, rep: &ScanReport, actions: &mut Vec<Act
 
 fn draw_gitignore_preview(ui: &mut egui::Ui, rep: &ScanReport) {
     let gi = generate_gitignore(rep);
+    let has_gi = rep.project.has_gitignore;
+    let title = if has_gi {
+        "软件默认生成的 .gitignore（预览，仅供参考）"
+    } else {
+        "将自动生成的 .gitignore（预览）"
+    };
     egui::CollapsingHeader::new(
-        RichText::new("将自动生成的 .gitignore（预览）")
+        RichText::new(title)
             .size(14.0)
             .color(TEXT_MAIN),
     )
@@ -9147,7 +9370,11 @@ fn draw_gitignore_preview(ui: &mut egui::Ui, rep: &ScanReport) {
     .default_open(false)
     .show(ui, |ui| {
         ui.label(
-            RichText::new("发布时会把下面这份内容作为 .gitignore 放进仓库；你的文件夹里现在没有它时才会生成。")
+            RichText::new(if has_gi {
+                "你的文件夹里已经有 .gitignore，发布时会使用你现有的文件，不会用下面这份内容覆盖它。"
+            } else {
+                "发布时会把下面这份内容作为 .gitignore 放进仓库；你的文件夹里现在没有它，软件会自动生成一份一起上传。"
+            })
                 .size(12.0)
                 .color(TEXT_SUB),
         );
@@ -9174,7 +9401,7 @@ fn draw_gitignore_preview(ui: &mut egui::Ui, rep: &ScanReport) {
 fn draw_skipped_list(ui: &mut egui::Ui, rep: &ScanReport, actions: &mut Vec<Action>) {
     ui.add_space(2.0);
     ui.label(
-        RichText::new("下面这些是软件自动标记为「已跳过」、不会上传的内容（编译产物可以重新生成，exe / msi 这类发布成品留到 Release 单独上传）。如果你确实想让某个文件进仓库，点右边的「必须上传」，它会归到「将上传」页（不会自动跳转，自己点标签查看）。")
+        RichText::new("下面这些是「已跳过」、不会上传的内容：可能是软件自动排除的（编译产物可以重新生成，exe / msi 这类发布成品留到 Release 单独上传），也可能是你手动排除的。想让某个被跳过的文件进仓库，可以点右边的「必须上传」，它会归到「将上传」页（不会自动跳转）；过大的文件、版本控制目录和快捷方式不能强制上传。")
             .size(12.5)
             .color(TEXT_SUB),
     );
@@ -9225,7 +9452,7 @@ fn draw_skipped_list(ui: &mut egui::Ui, rep: &ScanReport, actions: &mut Vec<Acti
                 match s.reason {
                     SkipReason::UserExcluded => {
                         if mini_btn(ui, "恢复上传", ACCENT, ACCENT_BORDER)
-                            .on_hover_text("取消排除，让它回到上传清单")
+                            .on_hover_text("取消排除，恢复软件原来的自动分类")
                             .clicked()
                         {
                             actions.push(Action::ClearExcluded(s.rel.clone()));

@@ -29,6 +29,61 @@ fn repos_path() -> PathBuf {
     config_dir().join("repos.txt")
 }
 
+fn window_size_path() -> PathBuf {
+    config_dir().join("window.txt")
+}
+
+/// 解析窗口大小配置：每行 width=数字 / height=数字
+pub fn parse_window_size(text: &str) -> Option<(u32, u32)> {
+    let mut w: Option<u32> = None;
+    let mut h: Option<u32> = None;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let Ok(n) = v.trim().parse::<u32>() else {
+            continue;
+        };
+        match k.trim() {
+            "width" if (400..=16000).contains(&n) => w = Some(n),
+            "height" if (300..=12000).contains(&n) => h = Some(n),
+            _ => {}
+        }
+    }
+    match (w, h) {
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => None,
+    }
+}
+
+/// 读取上次关闭时保存的窗口大小（宽, 高）；没有保存或内容无效时返回 None
+pub fn load_window_size() -> Option<(u32, u32)> {
+    let text = std::fs::read_to_string(window_size_path()).ok()?;
+    parse_window_size(&text)
+}
+
+/// 保存窗口大小到本机配置目录；内容没有变化时避免重复写文件
+pub fn save_window_size(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("无法创建配置文件夹：{}", e))?;
+    let body = format!("width={}\nheight={}\n", width, height);
+    let path = window_size_path();
+    if let Ok(old) = std::fs::read_to_string(&path) {
+        if old == body {
+            return Ok(());
+        }
+    }
+    std::fs::write(&path, body).map_err(|e| format!("无法保存窗口大小：{}", e))
+}
+
 /// 放在本地项目根目录里的仓库识别文件名。
 /// 只要这个文件在，软件就知道这个本地文件夹对应哪个 GitHub 仓库，优先按它关联。
 pub const REPO_MARKER_FILE: &str = ".ghpublisher-repo.txt";
@@ -406,6 +461,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_size_parse() {
+        assert_eq!(parse_window_size("width=1200\nheight=900\n"), Some((1200, 900)));
+        assert_eq!(parse_window_size("width = 1040\nheight = 800"), Some((1040, 800)));
+        assert_eq!(parse_window_size("width=1200"), None);
+        assert_eq!(parse_window_size("width=0\nheight=900"), None);
+        assert_eq!(parse_window_size("width=99999\nheight=900"), None);
+        assert_eq!(parse_window_size("width=abc\nheight=900"), None);
+        assert_eq!(parse_window_size(""), None);
+    }
+
+    #[test]
     fn repo_marker_roundtrip() {
         let tmp = std::env::temp_dir().join(format!("ghpub_marker_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -518,6 +584,12 @@ mod tests {
         let mut s3 = Store::load();
         s3.clear(root);
         assert!(!s3.has_any(root));
+
+        // 窗口大小保存到配置文件，下次启动时能读回来
+        assert_eq!(load_window_size(), None);
+        assert!(save_window_size(1200, 900).is_ok());
+        assert!(save_window_size(1200, 900).is_ok());
+        assert_eq!(load_window_size(), Some((1200, 900)));
 
         std::env::remove_var("GHPUB_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&tmp);
