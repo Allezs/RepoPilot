@@ -663,6 +663,12 @@ struct App {
     about_icon: Option<egui::TextureHandle>,
     /// 自动更新：启动时后台检查 Releases，有新版本时底部「软件介绍」按钮会变成「发现更新」
     update_check_started: bool,
+    /// 是否正在检查更新（启动自动检查或手动点「检查更新」都算）
+    update_checking: bool,
+    /// 这次检查是不是用户在「软件介绍」里手动点的：完成后要显示结果，发现新版本直接弹更新弹窗
+    manual_update_check: bool,
+    /// 手动检查更新的结果说明：(文字, 是否失败)
+    update_manual_note: Option<(String, bool)>,
     update_info: Option<github::AppUpdateInfo>,
     update_dialog_open: bool,
     update_downloading: bool,
@@ -859,6 +865,9 @@ impl App {
             show_about: false,
             about_icon: None,
             update_check_started: false,
+            update_checking: false,
+            manual_update_check: false,
+            update_manual_note: None,
             update_info: None,
             update_dialog_open: false,
             update_downloading: false,
@@ -3131,7 +3140,26 @@ impl App {
     /// 各类临时提示只显示 5 秒，到时间自动隐藏；重新出现或换成新内容时重新计时
     /// 启动后台检查 GitHub Releases 是否有新版本
     fn start_update_check(&mut self, ctx: &egui::Context) {
+        self.start_update_check_inner(ctx, false);
+    }
+
+    /// 在「软件介绍」窗口手动点「检查更新」：重新检查一次，并把结果显示给用户
+    fn start_manual_update_check(&mut self, ctx: &egui::Context) {
+        self.update_manual_note = None;
+        if self.update_checking {
+            // 启动时的自动检查还没结束，直接复用这次结果，结束后按手动检查显示
+            self.manual_update_check = true;
+            ctx.request_repaint();
+            return;
+        }
+        self.start_update_check_inner(ctx, true);
+        ctx.request_repaint();
+    }
+
+    fn start_update_check_inner(&mut self, ctx: &egui::Context, manual: bool) {
         self.update_check_started = true;
+        self.update_checking = true;
+        self.manual_update_check = manual;
         let tx = self.update_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -3195,11 +3223,42 @@ impl App {
     fn poll_update_messages(&mut self, ctx: &egui::Context) {
         loop {
             match self.update_rx.try_recv() {
-                Ok(UpdateMsg::CheckDone(Ok(Some(info)))) => {
-                    self.update_info = Some(info);
+                Ok(UpdateMsg::CheckDone(res)) => {
+                    self.update_checking = false;
+                    let manual = self.manual_update_check;
+                    self.manual_update_check = false;
+                    match res {
+                        Ok(Some(info)) => {
+                            self.update_info = Some(info);
+                            if manual {
+                                // 手动检查发现新版本：直接打开更新弹窗
+                                self.update_manual_note = None;
+                                self.show_about = false;
+                                self.update_dialog_open = true;
+                                self.update_error = None;
+                                self.update_cancelled_note = false;
+                            }
+                        }
+                        Ok(None) => {
+                            if manual {
+                                self.update_info = None;
+                                self.update_manual_note = Some((
+                                    format!(
+                                        "当前已经是最新版本（v{}）。",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                    false,
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.update_manual_note = Some((format!("检查更新失败：{}", e), true));
+                            }
+                        }
+                    }
                     ctx.request_repaint();
                 }
-                Ok(UpdateMsg::CheckDone(_)) => {}
                 Ok(UpdateMsg::Progress(bytes)) => {
                     let now = Instant::now();
                     if let Some((last_t, last_b)) = self.update_last_sample {
@@ -6619,6 +6678,7 @@ impl eframe::App for App {
                                     }
                                 } else if ui.add(ghost_button("软件介绍", 96.0)).clicked() {
                                     self.show_about = true;
+                                    self.update_manual_note = None;
                                 }
                             }
                             Page::Login => {
@@ -6949,6 +7009,7 @@ impl eframe::App for App {
             }
             let mut open = true;
             let mut close_clicked = false;
+            let mut check_update_clicked = false;
             egui::Window::new("软件介绍")
                 .open(&mut open)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -7015,7 +7076,7 @@ impl eframe::App for App {
                         "支持导入 AI 上传清单，也可以一键生成缺失的 README / LICENSE / .gitignore 模板",
                         "直接编辑已有仓库里的文件：查看、修改、上传、删除、新建文件夹",
                         "对比本地文件夹和仓库：一键替换本地更新的文件、添加本地新文件、删除仓库里多余的旧文件",
-                        "启动时自动检查 GitHub Releases：有新版本时主界面底部「软件介绍」按钮会变成跳动的「发现更新」，可在线下载并一键安装重启",
+                        "启动时自动检查 GitHub Releases，也可以在本窗口点「检查更新」手动检查；有新版本时主界面底部「软件介绍」按钮会变成跳动的「发现更新」，可在线下载并一键安装重启",
                         "软件只允许运行一个实例：再次打开会直接唤醒已经打开的旧窗口",
                         "会记住窗口大小：关闭时自动保存，下次打开恢复成上次关闭时的大小",
                         "登录令牌用 Windows 加密保存在本机；上传、替换、删除前都会确认，并支持进度与取消",
@@ -7036,13 +7097,53 @@ impl eframe::App for App {
                                 .color(TEXT_SUB),
                         );
                     });
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
+                    let about_status: Option<(String, Color32)> = if self.update_checking {
+                        Some((
+                            "正在检查 GitHub Releases 上的最新版本…".to_string(),
+                            TEXT_SUB,
+                        ))
+                    } else if let Some((text, is_error)) = &self.update_manual_note {
+                        Some((text.clone(), if *is_error { RED } else { GREEN_STRONG }))
+                    } else if let Some(info) = &self.update_info {
+                        Some((
+                            format!(
+                                "发现新版本 {}，关闭本窗口后点主界面底部的「发现更新」即可更新。",
+                                info.new_version
+                            ),
+                            ACCENT,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((text, color)) = about_status {
+                        ui.label(RichText::new(text).size(12.2).color(color));
+                        ui.add_space(4.0);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(primary_button("关闭", 96.0)).clicked() {
                             close_clicked = true;
                         }
+                        let check_label = if self.update_checking {
+                            "正在检查…"
+                        } else {
+                            "检查更新"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.update_checking,
+                                ghost_button(check_label, 116.0),
+                            )
+                            .on_hover_text("立即重新检查 GitHub Releases 上的最新版本，不会下载或安装")
+                            .clicked()
+                        {
+                            check_update_clicked = true;
+                        }
                     });
                 });
+            if check_update_clicked {
+                self.start_manual_update_check(&ctx);
+            }
             if !open || close_clicked {
                 self.show_about = false;
             }
