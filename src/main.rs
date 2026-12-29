@@ -504,8 +504,10 @@ struct App {
     store: Store,
     /// 当前页面：确认清单 / 登录 GitHub
     page: Page,
-    /// 模板生成提示（一键生成缺失的 README / LICENSE / .gitignore 后显示）
-    template_notice: Option<String>,
+    /// 模板生成提示（一键生成缺失的 README / LICENSE / .gitignore 后显示 5 秒自动消失）
+    template_notice: Option<(String, Instant)>,
+    /// 其它各类临时提示（提示 / 成功 / 错误）的 5 秒自动隐藏计时：key -> (当前内容, 到期时间)
+    notice_deadlines: HashMap<&'static str, (String, Instant)>,
     /// 登录页输入框里的 GitHub 令牌
     token_input: String,
     /// 登录页是否显示令牌明文
@@ -686,6 +688,7 @@ impl App {
             store: Store::load(),
             page: Page::Checklist,
             template_notice: None,
+            notice_deadlines: HashMap::new(),
             token_input: saved_token,
             show_token: false,
             github_user: saved_user,
@@ -2750,7 +2753,7 @@ impl App {
         let need_license = !rep.project.has_license;
         let need_gitignore = !rep.project.has_gitignore;
         if !need_readme && !need_license && !need_gitignore {
-            self.template_notice = Some("README、LICENSE、.gitignore 都已经存在，不需要生成模板。".into());
+            self.set_template_notice("README、LICENSE、.gitignore 都已经存在，不需要生成模板。".into());
             return;
         }
         let name = rep
@@ -2826,11 +2829,55 @@ impl App {
             if !failed.is_empty() {
                 msg.push_str(&format!("；失败：{}", failed.join("、")));
             }
-            self.template_notice = Some(msg);
+            self.set_template_notice(msg);
         } else if !failed.is_empty() {
-            self.template_notice = Some(format!("模板生成失败：{}", failed.join("、")));
+            self.set_template_notice(format!("模板生成失败：{}", failed.join("、")));
         } else {
-            self.template_notice = Some("缺失的模板文件都已经存在，没有覆盖任何文件。".into());
+            self.set_template_notice("缺失的模板文件都已经存在，没有覆盖任何文件。".into());
+        }
+    }
+
+    /// 显示模板生成提示，5 秒后自动消失
+    fn set_template_notice(&mut self, msg: String) {
+        self.template_notice = Some((msg, Instant::now() + Duration::from_secs(5)));
+    }
+
+    /// 各类临时提示只显示 5 秒，到时间自动隐藏；重新出现或换成新内容时重新计时
+    fn auto_hide_notices(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut map = std::mem::take(&mut self.notice_deadlines);
+        macro_rules! check_notice {
+            ($key:literal => $field:ident) => {
+                if notice_expired($key, self.$field.as_deref(), now, &mut map) {
+                    self.$field = None;
+                }
+            };
+        }
+        check_notice!("login_note" => login_note);
+        check_notice!("login_error" => login_error);
+        check_notice!("publish_error" => publish_error);
+        check_notice!("latest_note" => latest_note);
+        check_notice!("latest_error" => latest_error);
+        check_notice!("release_dup_note" => release_dup_note);
+        check_notice!("release_dup_error" => release_dup_error);
+        check_notice!("release_error" => release_error);
+        check_notice!("repos_error" => repos_error);
+        check_notice!("edit_error" => edit_error);
+        check_notice!("edit_cancelled_note" => edit_cancelled_note);
+        check_notice!("edit_compare_error" => edit_compare_error);
+        // 导入 AI 清单的提示（可能是成功、警告或错误）同样 5 秒后自动隐藏
+        let import_text = self
+            .import_notice
+            .as_ref()
+            .map(|n| format!("{}|{}", n.title, n.detail));
+        if notice_expired("import_notice", import_text.as_deref(), now, &mut map) {
+            self.import_notice = None;
+        }
+        // 只要还有提示在显示，就在到期时自动刷新界面，不需要移动鼠标
+        let next = map.values().map(|(_, until)| *until).min();
+        self.notice_deadlines = map;
+        if let Some(until) = next {
+            ctx.request_repaint_after(until.saturating_duration_since(now));
         }
     }
 
@@ -5186,6 +5233,16 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // 登录、发布、Release、仓库编辑等各类临时提示只显示 5 秒，到时间自动隐藏
+        self.auto_hide_notices(&ctx);
+        // 模板生成提示只显示 5 秒，到时间自动消失（即使不移动鼠标也会刷新界面）
+        if let Some((_, until)) = self.template_notice.clone() {
+            if Instant::now() >= until {
+                self.template_notice = None;
+            } else {
+                ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+            }
+        }
         // 删除成功、上传成功等提示只显示 5 秒，到时间自动消失
         if let Some((msg, until)) = self.edit_notice_timer.clone() {
             if self.edit_notice.as_deref() != Some(msg.as_str()) {
@@ -6209,7 +6266,7 @@ impl eframe::App for App {
                 draw_summary(ui, rep);
                 ui.add_space(6.0);
                 draw_project_card(ui, rep, &mut generate_templates);
-                if let Some(note) = &self.template_notice {
+                if let Some((note, _)) = &self.template_notice {
                     ui.add_space(6.0);
                     notice_frame(GREEN_SOFT, GREEN_BORDER).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -6482,6 +6539,29 @@ impl eframe::App for App {
         if !actions.is_empty() {
             self.apply_actions(actions, &ctx);
         }
+    }
+}
+
+/// 检查一条临时提示是否已显示满 5 秒；内容变化时重新开始计时
+fn notice_expired(
+    key: &'static str,
+    text: Option<&str>,
+    now: Instant,
+    map: &mut HashMap<&'static str, (String, Instant)>,
+) -> bool {
+    let Some(t) = text else {
+        map.remove(key);
+        return false;
+    };
+    let need_reset = match map.get(key) {
+        Some((cur, _)) => cur != t,
+        None => true,
+    };
+    if need_reset {
+        map.insert(key, (t.to_string(), now + Duration::from_secs(5)));
+        false
+    } else {
+        map.get(key).map(|(_, until)| now >= *until).unwrap_or(false)
     }
 }
 
