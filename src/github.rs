@@ -9,7 +9,7 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::store::config_dir;
@@ -753,8 +753,50 @@ pub fn create_repo(
     })
 }
 
+enum BlobJobSource {
+    File(PathBuf),
+    Inline(Vec<u8>),
+}
+
+struct BlobUploadJob {
+    path: String,
+    source: BlobJobSource,
+}
+
+/// 把一个文件内容上传成 Git blob，返回 blob sha。
+fn upload_blob_job(
+    token: &str,
+    base: &str,
+    repo_full_name: &str,
+    job: &BlobUploadJob,
+) -> Result<String, String> {
+    let bytes = match &job.source {
+        BlobJobSource::File(path) => {
+            fs::read(path).map_err(|e| format!("读不到文件「{}」：{}", job.path, e))?
+        }
+        BlobJobSource::Inline(data) => data.clone(),
+    };
+    let body = format!(
+        "{{\"content\":{},\"encoding\":\"base64\"}}",
+        json_str(&base64_encode(&bytes))
+    );
+    let url = format!("{}/repos/{}/git/blobs", base, repo_full_name);
+    let res = api_request("POST", &url, Some(token), Some(&body))?;
+    if res.status != 201 {
+        return Err(api_fail(
+            res.status,
+            &res.body,
+            &format!("上传文件 {}", job.path),
+        ));
+    }
+    json_get_string(&res.body, "sha")
+        .ok_or_else(|| format!("上传文件 {} 后没拿到 GitHub 返回的编号。", job.path))
+}
+
 /// 把项目文件一次性提交到新建的空仓库（Git 数据接口：blob → tree → commit → ref）
 ///
+/// 文件数量多时同时上传多个 blob（最多 6 个并发），比逐个文件串行等待快很多；
+/// 文件树里的路径顺序仍按传入的 rels 顺序排列，不受上传完成先后影响。
 /// root 下按 rels 里的相对路径读取文件；extra_gitignore 是自动生成的 .gitignore 内容（用户没有 .gitignore 时才传）。
 pub fn upload_project_files(
     token: &str,
@@ -766,58 +808,111 @@ pub fn upload_project_files(
     cancel: Option<&AtomicBool>,
     mut progress: impl FnMut(String),
 ) -> Result<(), String> {
-    let total = rels.len() + if extra_gitignore.is_some() { 1 } else { 0 };
-    let base = api_base();
-    let mut tree_entries: Vec<String> = Vec::new();
+    let mut jobs: Vec<BlobUploadJob> = rels
+        .iter()
+        .map(|rel| BlobUploadJob {
+            path: rel.clone(),
+            source: BlobJobSource::File(root.join(rel)),
+        })
+        .collect();
+    if let Some(gi) = extra_gitignore {
+        jobs.push(BlobUploadJob {
+            path: ".gitignore".to_string(),
+            source: BlobJobSource::Inline(gi.as_bytes().to_vec()),
+        });
+    }
+    let total = jobs.len();
 
-    // 1) 逐个文件上传成 blob
-    for (i, rel) in rels.iter().enumerate() {
-        if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
-            return Err(CANCELLED_ERROR.into());
+    // 1) 上传文件内容为 blob：3 个以内逐个上传，文件多时并发上传（最多 6 个同时进行）
+    if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+        return Err(CANCELLED_ERROR.into());
+    }
+    let base = api_base();
+    let worker_count = if total <= 3 { 1 } else { total.min(6) };
+    let next_idx = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let mut blob_shas: Vec<Option<String>> = vec![None; total];
+    let mut first_err: Option<String> = None;
+    let mut done = 0usize;
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let tx = result_tx.clone();
+            let jobs_ref = &jobs;
+            let next_ref = &next_idx;
+            let stop_ref = &stop;
+            let base_ref = base.as_str();
+            scope.spawn(move || loop {
+                if stop_ref.load(Ordering::Relaxed)
+                    || cancel.map_or(false, |c| c.load(Ordering::Relaxed))
+                {
+                    break;
+                }
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= jobs_ref.len() {
+                    break;
+                }
+                let res = upload_blob_job(token, base_ref, repo_full_name, &jobs_ref[idx]);
+                let failed = res.is_err();
+                if tx.send((idx, res)).is_err() {
+                    break;
+                }
+                if failed {
+                    stop_ref.store(true, Ordering::Relaxed);
+                }
+            });
         }
-        progress(format!("正在上传文件 {}/{}：{}", i + 1, total, rel));
-        let path = root.join(rel);
-        let bytes = fs::read(&path).map_err(|e| format!("读不到文件「{}」：{}", rel, e))?;
-        let body = format!(
-            "{{\"content\":{},\"encoding\":\"base64\"}}",
-            json_str(&base64_encode(&bytes))
-        );
-        let url = format!("{}/repos/{}/git/blobs", base, repo_full_name);
-        let res = api_request("POST", &url, Some(token), Some(&body))?;
-        if res.status != 201 {
-            return Err(api_fail(res.status, &res.body, &format!("上传文件 {}", rel)));
+        drop(result_tx);
+        while done < total {
+            match result_rx.recv() {
+                Ok((idx, res)) => {
+                    if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+                        first_err = Some(CANCELLED_ERROR.to_string());
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    match res {
+                        Ok(sha) => {
+                            done += 1;
+                            blob_shas[idx] = Some(sha);
+                            progress(format!(
+                                "正在上传文件（已完成 {}/{}）：{}",
+                                done, total, jobs[idx].path
+                            ));
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
         }
-        let sha = json_get_string(&res.body, "sha")
-            .ok_or_else(|| format!("上传文件 {} 后没拿到 GitHub 返回的编号。", rel))?;
+    });
+
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+        return Err(CANCELLED_ERROR.into());
+    }
+    if done < total {
+        return Err("文件没有全部上传完成，请检查网络后重试。".into());
+    }
+    let mut tree_entries: Vec<String> = Vec::with_capacity(total);
+    for (job, sha) in jobs.iter().zip(blob_shas.iter()) {
+        let sha = sha
+            .as_deref()
+            .ok_or_else(|| format!("上传文件 {} 后没有拿到编号，请重试。", job.path))?;
         tree_entries.push(format!(
             "{{\"path\":{},\"mode\":\"100644\",\"type\":\"blob\",\"sha\":{}}}",
-            json_str(rel),
-            json_str(&sha)
-        ));
-    }
-
-    if let Some(gi) = extra_gitignore {
-        if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
-            return Err(CANCELLED_ERROR.into());
-        }
-        progress(format!(
-            "正在上传自动生成的 .gitignore（{}/{}）",
-            total, total
-        ));
-        let body = format!(
-            "{{\"content\":{},\"encoding\":\"base64\"}}",
-            json_str(&base64_encode(gi.as_bytes()))
-        );
-        let url = format!("{}/repos/{}/git/blobs", base, repo_full_name);
-        let res = api_request("POST", &url, Some(token), Some(&body))?;
-        if res.status != 201 {
-            return Err(api_fail(res.status, &res.body, "上传 .gitignore"));
-        }
-        let sha = json_get_string(&res.body, "sha")
-            .ok_or_else(|| "上传 .gitignore 后没拿到 GitHub 返回的编号。".to_string())?;
-        tree_entries.push(format!(
-            "{{\"path\":\".gitignore\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":{}}}",
-            json_str(&sha)
+            json_str(&job.path),
+            json_str(sha)
         ));
     }
 
@@ -3250,6 +3345,103 @@ mod tests {
         assert!(reqs[15].1.contains("\"message\":\"编辑 README\""));
         assert!(reqs[16].0.starts_with("DELETE /repos/me/demo/contents/src/old.txt "));
         assert!(reqs[16].1.contains("\"sha\":\"d2\""));
+    }
+
+    #[test]
+    fn parallel_upload_keeps_all_files_and_tree_order() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let file_count = 10usize;
+        let server = std::thread::spawn(move || {
+            let mut blob_bodies: Vec<String> = Vec::new();
+            let mut tree_body = String::new();
+            let mut commit_body = String::new();
+            let mut ref_body = String::new();
+            let mut blob_seq = 0usize;
+            for _ in 0..(file_count + 3) {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (head, body) = read_http(&mut stream);
+                let first = head.lines().next().unwrap_or("").to_string();
+                let (status, reason, resp_body) = if first.contains("/git/blobs ") {
+                    blob_seq += 1;
+                    blob_bodies.push(body.clone());
+                    (201, "Created", format!("{{\"sha\":\"blob{}\"}}", blob_seq))
+                } else if first.contains("/git/trees ") {
+                    tree_body = body.clone();
+                    (201, "Created", r#"{"sha":"tree1"}"#.to_string())
+                } else if first.contains("/git/commits ") {
+                    commit_body = body.clone();
+                    (201, "Created", r#"{"sha":"commit1"}"#.to_string())
+                } else if first.starts_with("PATCH /repos/me/demo/git/refs/heads/main ") {
+                    ref_body = body.clone();
+                    (200, "OK", r#"{"ref":"refs/heads/main"}"#.to_string())
+                } else {
+                    (500, "Internal Server Error", r#"{"message":"unexpected"}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    reason,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            (blob_bodies, tree_body, commit_body, ref_body)
+        });
+
+        std::env::set_var("GHPUB_GITHUB_API", format!("http://127.0.0.1:{}", port));
+        let root = std::env::temp_dir().join(format!("ghpub_parallel_upload_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let mut rels: Vec<String> = Vec::new();
+        for i in 0..file_count {
+            let rel = if i % 2 == 0 {
+                format!("file{}.txt", i)
+            } else {
+                format!("sub/中文文件{}.txt", i)
+            };
+            fs::write(root.join(&rel), format!("content-{}", i)).unwrap();
+            rels.push(rel);
+        }
+        let mut progress = Vec::new();
+        upload_project_files(
+            "ghp_test",
+            "me/demo",
+            "main",
+            &root,
+            &rels,
+            None,
+            None,
+            |m| progress.push(m),
+        )
+        .unwrap();
+        let (blob_bodies, tree_body, commit_body, ref_body) = server.join().unwrap();
+        std::env::remove_var("GHPUB_GITHUB_API");
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(blob_bodies.len(), file_count);
+        // 并发上传完成顺序可能不同，但每个文件都必须有对应 blob，且文件树路径顺序保持和 rels 一致
+        for i in 0..file_count {
+            let needle = format!("\"path\":\"{}\"", rels[i].replace('\\', "\\\\"));
+            assert!(tree_body.contains(&needle), "missing tree path: {}", rels[i]);
+        }
+        let positions: Vec<usize> = rels
+            .iter()
+            .map(|rel| tree_body.find(&format!("\"path\":\"{}\"", rel)).unwrap())
+            .collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]));
+        for i in 0..file_count {
+            assert!(tree_body.contains(&format!("\"sha\":\"blob{}\"", i + 1)));
+        }
+        assert!(commit_body.contains("\"tree\":\"tree1\""));
+        assert!(ref_body.contains("\"sha\":\"commit1\""));
+        assert!(progress.iter().any(|m| m.contains("已完成 10/10")));
     }
 
     #[test]
