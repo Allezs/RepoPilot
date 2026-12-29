@@ -10,6 +10,8 @@ mod store;
 use eframe::egui::{self, Color32, FontId, RichText, TextStyle};
 use scanner::{format_size, generate_gitignore, FileEntry, Marks, ScanReport, SkipReason, WarnLevel};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -37,6 +39,92 @@ const RED_BORDER: Color32 = Color32::from_rgb(254, 202, 202);
 const AMBER: Color32 = Color32::from_rgb(180, 83, 9);
 const AMBER_SOFT: Color32 = Color32::from_rgb(255, 251, 235);
 const AMBER_BORDER: Color32 = Color32::from_rgb(253, 230, 138);
+
+/// 窗口标题（主窗口和单实例唤醒旧窗口都使用同一个标题）
+const APP_WINDOW_TITLE: &str = "GitHub 一键发布";
+/// 单实例互斥锁名称（只在当前 Windows 登录会话内生效）
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\RepoPilot_SingleInstance_v1";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *mut c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn GetLastError() -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+    fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+    fn IsIconic(hwnd: *mut c_void) -> i32;
+    fn SetWindowPos(
+        hwnd: *mut c_void,
+        hwnd_insert_after: *mut c_void,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+    fn BringWindowToTop(hwnd: *mut c_void) -> i32;
+    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn FlashWindow(hwnd: *mut c_void, b_invert: i32) -> i32;
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 唤醒已经打开的旧窗口：还原最小化、置顶并切到前台。
+/// 如果旧进程还在启动中，最多等 4 秒等它把窗口创建出来。
+fn activate_existing_instance_window() {
+    let title = wide_null(APP_WINDOW_TITLE);
+    let mut hwnd = std::ptr::null_mut();
+    for _ in 0..40 {
+        hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if !hwnd.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            // SW_RESTORE = 9：从最小化还原
+            ShowWindow(hwnd, 9);
+        } else {
+            // SW_SHOW = 5
+            ShowWindow(hwnd, 5);
+        }
+        // SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        FlashWindow(hwnd, 1);
+    }
+}
+
+/// 只允许一个软件实例运行。已有旧实例时唤醒它的窗口，然后当前进程直接退出。
+fn ensure_single_instance() {
+    let name = wide_null(SINGLE_INSTANCE_MUTEX);
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return;
+    }
+    if unsafe { GetLastError() } == 183 {
+        // ERROR_ALREADY_EXISTS：已有旧实例在运行
+        activate_existing_instance_window();
+        std::process::exit(0);
+    }
+    // 互斥锁句柄故意不关闭，进程退出时由 Windows 自动释放
+    let _ = handle;
+}
 
 /// 用系统时间估算当前年份（用于 LICENSE 模板的版权年份）
 fn current_year_approx() -> i32 {
@@ -87,6 +175,9 @@ fn main() -> eframe::Result {
         }
     }
 
+    // 单实例：已有旧实例在运行时，唤醒旧窗口并退出当前进程
+    ensure_single_instance();
+
     // 可选：把文件夹路径作为启动参数，打开窗口后自动扫描
     let mut initial: Option<PathBuf> = None;
     if let Some(arg) = args.get(1) {
@@ -103,7 +194,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1040.0, 800.0])
         .with_min_inner_size([860.0, 640.0])
-        .with_title("GitHub 一键发布");
+        .with_title(APP_WINDOW_TITLE);
     // 窗口左上角和任务栏图标：用与 exe 相同的黑白蓝猫猫上传图标，避免使用 egui 默认图标
     if let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon_256.png")) {
         let rgba = img.to_rgba8();
@@ -119,7 +210,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "GitHub 一键发布",
+        APP_WINDOW_TITLE,
         options,
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
@@ -270,6 +361,13 @@ enum PublishMsg {
     Done(Result<(String, String), String>),
     /// 用户点了取消
     Cancelled(String),
+}
+
+/// 自动更新检查 / 下载线程发回主界面的消息
+enum UpdateMsg {
+    CheckDone(Result<Option<github::AppUpdateInfo>, String>),
+    Progress(u64),
+    DownloadDone(Result<PathBuf, String>),
 }
 
 /// 编辑仓库文件时后台线程发回主界面的消息
@@ -538,6 +636,21 @@ struct App {
     /// 「软件介绍」窗口是否打开，以及窗口里显示的软件图标纹理
     show_about: bool,
     about_icon: Option<egui::TextureHandle>,
+    /// 自动更新：启动时后台检查 Releases，有新版本时底部「软件介绍」按钮会变成「发现更新」
+    update_check_started: bool,
+    update_info: Option<github::AppUpdateInfo>,
+    update_dialog_open: bool,
+    update_downloading: bool,
+    update_downloaded_bytes: u64,
+    update_total_bytes: u64,
+    update_speed_bps: f64,
+    update_last_sample: Option<(Instant, u64)>,
+    update_downloaded_path: Option<PathBuf>,
+    update_error: Option<String>,
+    update_cancelled_note: bool,
+    update_cancel_flag: Option<Arc<AtomicBool>>,
+    update_tx: Sender<UpdateMsg>,
+    update_rx: Receiver<UpdateMsg>,
     /// 第 4 步表单：仓库名 / 是否私有 / 仓库简介
     repo_name: String,
     repo_private: bool,
@@ -675,6 +788,7 @@ impl App {
         let (latest_tx, latest_rx) = channel();
         let (edit_tx, edit_rx) = channel();
         let (edit_compare_tx, edit_compare_rx) = channel();
+        let (update_tx, update_rx) = channel();
         Self {
             path_input,
             auto_scan,
@@ -707,6 +821,20 @@ impl App {
             notice_ai_copied: false,
             show_about: false,
             about_icon: None,
+            update_check_started: false,
+            update_info: None,
+            update_dialog_open: false,
+            update_downloading: false,
+            update_downloaded_bytes: 0,
+            update_total_bytes: 0,
+            update_speed_bps: 0.0,
+            update_last_sample: None,
+            update_downloaded_path: None,
+            update_error: None,
+            update_cancelled_note: false,
+            update_cancel_flag: None,
+            update_tx,
+            update_rx,
             repo_name: String::new(),
             repo_private: false,
             repo_desc: String::new(),
@@ -2843,6 +2971,177 @@ impl App {
     }
 
     /// 各类临时提示只显示 5 秒，到时间自动隐藏；重新出现或换成新内容时重新计时
+    /// 启动后台检查 GitHub Releases 是否有新版本
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        self.update_check_started = true;
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = github::check_app_update();
+            let _ = tx.send(UpdateMsg::CheckDone(res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 点击「确认更新」后：后台下载 Releases 里的最新安装包
+    fn start_update_download(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        let Some(asset) = info.asset.clone() else {
+            self.update_error = Some("这个 Release 没有附带可下载的 Windows 安装包，请打开 Release 页面手动下载。".into());
+            return;
+        };
+        let dest = std::env::temp_dir()
+            .join("RepoPilotUpdate")
+            .join(format!("RepoPilot_v{}.exe", info.new_version));
+        if let Some(parent) = dest.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                self.update_error = Some(format!("无法创建更新文件夹：{}", e));
+                return;
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel_flag = Some(cancel.clone());
+        self.update_downloading = true;
+        self.update_downloaded_path = None;
+        self.update_error = None;
+        self.update_cancelled_note = false;
+        self.update_downloaded_bytes = 0;
+        self.update_total_bytes = asset.size;
+        self.update_speed_bps = 0.0;
+        self.update_last_sample = Some((Instant::now(), 0));
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let tx_progress = tx.clone();
+            let ctx_progress = ctx.clone();
+            let res = github::download_app_update(
+                &asset.download_url,
+                &dest,
+                asset.size,
+                asset.digest.as_deref(),
+                move |bytes| {
+                    let _ = tx_progress.send(UpdateMsg::Progress(bytes));
+                    ctx_progress.request_repaint();
+                },
+                cancel,
+            );
+            let done = res.map(|_| dest);
+            let _ = tx.send(UpdateMsg::DownloadDone(done));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 接收后台检查更新 / 下载进度 / 下载完成的消息
+    fn poll_update_messages(&mut self, ctx: &egui::Context) {
+        loop {
+            match self.update_rx.try_recv() {
+                Ok(UpdateMsg::CheckDone(Ok(Some(info)))) => {
+                    self.update_info = Some(info);
+                    ctx.request_repaint();
+                }
+                Ok(UpdateMsg::CheckDone(_)) => {}
+                Ok(UpdateMsg::Progress(bytes)) => {
+                    let now = Instant::now();
+                    if let Some((last_t, last_b)) = self.update_last_sample {
+                        let dt = now.duration_since(last_t).as_secs_f64();
+                        if dt >= 0.12 && bytes >= last_b {
+                            let instant = (bytes - last_b) as f64 / dt;
+                            self.update_speed_bps = if self.update_speed_bps <= 0.0 {
+                                instant
+                            } else {
+                                self.update_speed_bps * 0.65 + instant * 0.35
+                            };
+                            self.update_last_sample = Some((now, bytes));
+                        }
+                    } else {
+                        self.update_last_sample = Some((now, bytes));
+                    }
+                    self.update_downloaded_bytes = bytes;
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Ok(UpdateMsg::DownloadDone(Ok(path))) => {
+                    self.update_downloading = false;
+                    self.update_cancel_flag = None;
+                    self.update_speed_bps = 0.0;
+                    self.update_error = None;
+                    self.update_cancelled_note = false;
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        self.update_downloaded_bytes = meta.len();
+                        if self.update_total_bytes == 0 {
+                            self.update_total_bytes = meta.len();
+                        }
+                    }
+                    self.update_downloaded_path = Some(path);
+                    ctx.request_repaint();
+                }
+                Ok(UpdateMsg::DownloadDone(Err(e))) => {
+                    self.update_downloading = false;
+                    self.update_cancel_flag = None;
+                    self.update_speed_bps = 0.0;
+                    if e == github::CANCELLED_ERROR {
+                        self.update_downloaded_bytes = 0;
+                        self.update_cancelled_note = true;
+                        self.update_error = None;
+                    } else {
+                        self.update_error = Some(e);
+                    }
+                    ctx.request_repaint();
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn cancel_update_download(&mut self) {
+        if let Some(flag) = &self.update_cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 下载完成后：退出当前软件，让后台 PowerShell 把下载的新 exe 覆盖到当前位置并重新打开
+    fn install_downloaded_update(&self) -> Result<(), String> {
+        let downloaded = self
+            .update_downloaded_path
+            .clone()
+            .ok_or_else(|| "还没有下载好新版本。".to_string())?;
+        let current = std::env::current_exe()
+            .map_err(|e| format!("找不到当前软件的位置：{}", e))?;
+        // 先确认软件所在文件夹可写；如果放在 Program Files 或只读目录，就不要贸然退出
+        if let Some(parent) = current.parent() {
+            let probe = parent.join(format!(".repopilot_update_probe_{}", std::process::id()));
+            match std::fs::File::create(&probe) {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&probe);
+                }
+                Err(_) => {
+                    return Err("当前软件所在的文件夹没有写入权限（可能放在了 Program Files 或只读目录）。可以点「打开所在文件夹」，把新版本安装包手动复制出来使用。".into());
+                }
+            }
+        }
+        let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
+        let src = quote(&downloaded);
+        let dst = quote(&current);
+        let script = format!(
+            "Start-Sleep -Milliseconds 1200; $ok=$false; for($i=0;$i -lt 20 -and -not $ok;$i++){{ try{{ Copy-Item -LiteralPath {src} -Destination {dst} -Force -ErrorAction Stop; $ok=$true }} catch{{ Start-Sleep -Milliseconds 500 }} }}; if($ok){{ Start-Process -FilePath {dst} -WorkingDirectory (Split-Path -Parent {dst}) }}"
+        );
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.arg("-NoProfile")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-WindowStyle")
+            .arg("Hidden")
+            .arg("-Command")
+            .arg(script);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("无法启动更新程序：{}", e))?;
+        // 给 PowerShell 一点启动时间，然后退出旧版本，释放 exe 文件锁
+        std::thread::sleep(Duration::from_millis(180));
+        std::process::exit(0);
+    }
+
     fn auto_hide_notices(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let mut map = std::mem::take(&mut self.notice_deadlines);
@@ -5233,6 +5532,15 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // 启动时在后台检查 GitHub Releases 是否有新版本，并接收检查 / 下载进度
+        if !self.update_check_started {
+            self.start_update_check(&ctx);
+        }
+        self.poll_update_messages(&ctx);
+        if self.update_info.is_some() {
+            // 让底部「发现更新」按钮保持跳动动画
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
         // 登录、发布、Release、仓库编辑等各类临时提示只显示 5 秒，到时间自动隐藏
         self.auto_hide_notices(&ctx);
         // 模板生成提示只显示 5 秒，到时间自动消失（即使不移动鼠标也会刷新界面）
@@ -6028,7 +6336,13 @@ impl eframe::App for App {
                                 if ui.add(ghost_button("编辑仓库文件…", 126.0)).clicked() {
                                     nav = Some(Page::RepoEdit);
                                 }
-                                if ui.add(ghost_button("软件介绍", 96.0)).clicked() {
+                                if self.update_info.is_some() {
+                                    if update_button(ui, &ctx).clicked() {
+                                        self.update_dialog_open = true;
+                                        self.update_error = None;
+                                        self.update_cancelled_note = false;
+                                    }
+                                } else if ui.add(ghost_button("软件介绍", 96.0)).clicked() {
                                     self.show_about = true;
                                 }
                             }
@@ -6386,6 +6700,8 @@ impl eframe::App for App {
                         "支持导入 AI 上传清单，也可以一键生成缺失的 README / LICENSE / .gitignore 模板",
                         "直接编辑已有仓库里的文件：查看、修改、上传、删除、新建文件夹",
                         "对比本地文件夹和仓库：一键替换本地更新的文件、添加本地新文件、删除仓库里多余的旧文件",
+                        "启动时自动检查 GitHub Releases：有新版本时底部「软件介绍」按钮会变成跳动的「发现更新」，可在线下载并一键安装重启",
+                        "软件只允许运行一个实例：再次打开会直接唤醒已经打开的旧窗口",
                         "登录令牌用 Windows 加密保存在本机；上传、替换、删除前都会确认，并支持进度与取消",
                     ] {
                         ui.label(
@@ -6413,6 +6729,429 @@ impl eframe::App for App {
                 });
             if !open || close_clicked {
                 self.show_about = false;
+            }
+        }
+
+        // 自动更新弹窗：显示本地旧版本号、Releases 新版本号、更新说明和下载进度
+        if self.update_dialog_open {
+            if let Some(info) = self.update_info.clone() {
+                if self.about_icon.is_none() {
+                    if let Ok(img) =
+                        image::load_from_memory(include_bytes!("../assets/icon_256.png"))
+                    {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                        let color_image =
+                            egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+                        self.about_icon = Some(ctx.load_texture(
+                            "about_icon",
+                            color_image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                let mut open = true;
+                let mut close_clicked = false;
+                let mut confirm_clicked = false;
+                let mut cancel_download_clicked = false;
+                let mut open_release_clicked = false;
+                let mut open_folder_clicked = false;
+                let mut install_clicked = false;
+                let downloading = self.update_downloading;
+                let downloaded_path = self.update_downloaded_path.clone();
+                let has_downloaded = downloaded_path.is_some();
+                let downloaded_bytes = self.update_downloaded_bytes;
+                let total_bytes = self.update_total_bytes;
+                let speed_bps = self.update_speed_bps;
+                let error = self.update_error.clone();
+                let cancelled_note = self.update_cancelled_note;
+                let has_asset = info.asset.is_some();
+                let progress = if total_bytes > 0 {
+                    (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                egui::Window::new("软件更新")
+                    .open(&mut open)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(620.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(Color32::WHITE)
+                            .stroke(egui::Stroke::new(1.0, CARD_BORDER))
+                            .corner_radius(egui::CornerRadius::same(14))
+                            .inner_margin(egui::Margin::symmetric(22, 16)),
+                    )
+                    .show(&ctx, |ui| {
+                        ui.set_width(580.0);
+                        // 顶部：图标 + 标题
+                        ui.horizontal(|ui| {
+                            if let Some(tex) = &self.about_icon {
+                                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                    tex.id(),
+                                    egui::vec2(72.0, 72.0),
+                                )));
+                                ui.add_space(10.0);
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("发现新版本")
+                                        .size(22.0)
+                                        .strong()
+                                        .color(TEXT_MAIN),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "RepoPilot 有新版本可以更新（{}）",
+                                        info.tag_name
+                                    ))
+                                    .size(12.8)
+                                    .color(TEXT_SUB),
+                                );
+                                if !info.title.trim().is_empty()
+                                    && info.title.trim() != info.tag_name.trim()
+                                {
+                                    ui.label(
+                                        RichText::new(format!("发布标题：{}", info.title.trim()))
+                                            .size(12.3)
+                                            .color(TEXT_SUB),
+                                    );
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+
+                        // 版本对比卡片
+                        notice_frame(ACCENT_SOFT, ACCENT_BORDER).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("本地旧版本")
+                                            .size(11.5)
+                                            .color(TEXT_SUB),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("v{}", info.current_version))
+                                            .size(19.0)
+                                            .strong()
+                                            .color(TEXT_MAIN),
+                                    );
+                                });
+                                ui.add_space(18.0);
+                                ui.label(
+                                    RichText::new("→")
+                                        .size(20.0)
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                                ui.add_space(18.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Releases 新版本")
+                                            .size(11.5)
+                                            .color(TEXT_SUB),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("v{}", info.new_version))
+                                            .size(19.0)
+                                            .strong()
+                                            .color(ACCENT),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (badge, _) = ui.allocate_exact_size(
+                                            egui::vec2(68.0, 24.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let p = ui.painter();
+                                        p.rect_filled(
+                                            badge,
+                                            egui::CornerRadius::same(12),
+                                            GREEN_SOFT,
+                                        );
+                                        p.text(
+                                            badge.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "可更新",
+                                            FontId::new(
+                                                12.0,
+                                                egui::FontFamily::Proportional,
+                                            ),
+                                            GREEN_STRONG,
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        // 安装包和发布时间
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(asset) = &info.asset {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "安装包：{} · {}",
+                                        asset.name,
+                                        format_bytes_short(asset.size)
+                                    ))
+                                    .size(12.2)
+                                    .color(TEXT_SUB),
+                                );
+                                ui.add_space(12.0);
+                            }
+                            if !info.published_at.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "发布时间：{}",
+                                        format_iso_date_short(&info.published_at)
+                                    ))
+                                    .size(12.2)
+                                    .color(TEXT_SUB),
+                                );
+                            }
+                        });
+                        ui.add_space(8.0);
+
+                        // 更新说明（固定最大高度，内容多时在框内滚动）
+                        ui.label(
+                            RichText::new("更新内容")
+                                .size(14.5)
+                                .strong()
+                                .color(TEXT_MAIN),
+                        );
+                        ui.add_space(3.0);
+                        notice_frame(SOFT_BG, CARD_BORDER).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("update_release_notes")
+                                .max_height(150.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let notes = if info.notes.trim().is_empty() {
+                                        "这个版本没有填写更新说明。".to_string()
+                                    } else {
+                                        info.notes.trim().to_string()
+                                    };
+                                    ui.label(
+                                        RichText::new(notes).size(12.5).color(TEXT_MAIN),
+                                    );
+                                });
+                        });
+                        ui.add_space(8.0);
+
+                        // 下载进度 / 结果提示
+                        if downloading {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("正在从 GitHub 下载新版本…")
+                                        .size(13.2)
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.0}%", progress * 100.0))
+                                                .size(13.2)
+                                                .strong()
+                                                .color(ACCENT),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            update_progress_bar(ui, progress, ui.available_width());
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if total_bytes > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "已下载 {} / {}",
+                                            format_bytes_short(downloaded_bytes),
+                                            format_bytes_short(total_bytes)
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT_SUB),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "已下载 {}",
+                                            format_bytes_short(downloaded_bytes)
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT_SUB),
+                                    );
+                                }
+                                if speed_bps > 1024.0 {
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "速度 {}/s",
+                                            format_bytes_short(speed_bps as u64)
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT_SUB),
+                                    );
+                                }
+                                if total_bytes > downloaded_bytes && speed_bps > 1024.0 {
+                                    let secs = ((total_bytes - downloaded_bytes) as f64
+                                        / speed_bps)
+                                        .ceil() as u64;
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(format!("预计剩余 {}", format_eta(secs)))
+                                            .size(12.0)
+                                            .color(TEXT_SUB),
+                                    );
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("下载期间请保持网络连接；可以点「取消下载」中止，不会改动当前软件。")
+                                    .size(11.8)
+                                    .color(TEXT_SUB),
+                            );
+                        } else if let Some(path) = &downloaded_path {
+                            notice_frame(GREEN_SOFT, GREEN_BORDER).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("下载完成，新版本安装包已经准备好")
+                                        .size(13.3)
+                                        .strong()
+                                        .color(GREEN_STRONG),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(format!("保存位置：{}", path.display()))
+                                        .size(12.0)
+                                        .color(TEXT_SUB),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("点击「立即安装并重启」，软件会自动替换成新版本并重新打开。")
+                                        .size(12.2)
+                                        .color(TEXT_MAIN),
+                                );
+                            });
+                        } else if let Some(err) = &error {
+                            notice_frame(RED_SOFT, RED_BORDER).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(12.5)
+                                        .color(RED),
+                                );
+                            });
+                        } else if cancelled_note {
+                            notice_frame(AMBER_SOFT, AMBER_BORDER).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("已取消下载，还没有改动当前软件。需要时可以重新点「确认更新」。")
+                                        .size(12.5)
+                                        .color(AMBER),
+                                );
+                            });
+                        } else if !has_asset {
+                            notice_frame(AMBER_SOFT, AMBER_BORDER).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("这个 Release 没有附带可下载的 Windows 安装包。可以点「在浏览器打开发布页面」手动下载。")
+                                        .size(12.5)
+                                        .color(AMBER),
+                                );
+                            });
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "下载来源：GitHub Releases（{}） · 下载完成后会校验文件大小和 SHA-256",
+                                github::APP_UPDATE_REPO
+                            ))
+                            .size(11.5)
+                            .color(TEXT_SUB),
+                        );
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        // 底部固定操作按钮
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if has_downloaded {
+                                    if ui.add(primary_button("立即安装并重启", 150.0)).clicked() {
+                                        install_clicked = true;
+                                    }
+                                    if ui.add(ghost_button("打开所在文件夹", 140.0)).clicked() {
+                                        open_folder_clicked = true;
+                                    }
+                                    if ui.add(ghost_button("关闭", 76.0)).clicked() {
+                                        close_clicked = true;
+                                    }
+                                } else if downloading {
+                                    if ui.add(ghost_button("取消下载", 104.0)).clicked() {
+                                        cancel_download_clicked = true;
+                                    }
+                                    ui.add_enabled(false, primary_button("正在下载…", 124.0));
+                                } else {
+                                    if ui
+                                        .add_enabled(has_asset, primary_button("确认更新", 112.0))
+                                        .clicked()
+                                    {
+                                        confirm_clicked = true;
+                                    }
+                                    if ui
+                                        .add(ghost_button("在浏览器打开发布页面", 176.0))
+                                        .clicked()
+                                    {
+                                        open_release_clicked = true;
+                                    }
+                                    if ui.add(ghost_button("稍后再说", 88.0)).clicked() {
+                                        close_clicked = true;
+                                    }
+                                }
+                            },
+                        );
+                    });
+                if !open || close_clicked {
+                    if self.update_downloading {
+                        self.cancel_update_download();
+                    }
+                    self.update_dialog_open = false;
+                }
+                if confirm_clicked {
+                    self.start_update_download(&ctx);
+                }
+                if cancel_download_clicked {
+                    self.cancel_update_download();
+                }
+                if open_release_clicked && !info.html_url.trim().is_empty() {
+                    github::open_in_browser(&info.html_url);
+                }
+                if open_folder_clicked {
+                    if let Some(path) = &self.update_downloaded_path {
+                        reveal_in_explorer(path);
+                    }
+                }
+                if install_clicked {
+                    if let Err(e) = self.install_downloaded_update() {
+                        self.update_error = Some(e);
+                    }
+                }
+            } else {
+                self.update_dialog_open = false;
             }
         }
 
@@ -6593,6 +7332,111 @@ fn notice_frame(fill: Color32, border: Color32) -> egui::Frame {
         .stroke(egui::Stroke::new(1.0, border))
         .corner_radius(egui::CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(14, 10))
+}
+
+/// 底部「发现更新」按钮：比普通按钮更醒目，会定时轻轻向上跳一下并带呼吸光圈。
+fn update_button(ui: &mut egui::Ui, ctx: &egui::Context) -> egui::Response {
+    let size = egui::vec2(112.0, 36.0);
+    let (slot, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let t = ctx.input(|i| i.time) as f32;
+    // 每 1.7 秒跳一次，每次在空中停留约 0.35 秒
+    let cycle = 1.7_f32;
+    let phase = (t / cycle) % 1.0;
+    let jump = if phase < 0.34 {
+        -(std::f32::consts::PI * phase / 0.34).sin() * 4.5
+    } else {
+        0.0
+    };
+    let rect = slot.translate(egui::vec2(0.0, jump));
+    let resp = ui
+        .interact(
+            rect,
+            ui.make_persistent_id("discover_update_btn"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let pulse = 0.5 + 0.5 * (t * 3.6).sin();
+    let painter = ui.painter();
+    // 呼吸光圈
+    painter.rect_filled(
+        rect.expand(3.5 + pulse * 1.5),
+        egui::CornerRadius::same(14),
+        Color32::from_rgba_unmultiplied(37, 99, 235, 18),
+    );
+    painter.rect_filled(
+        rect.expand(1.5),
+        egui::CornerRadius::same(12),
+        Color32::from_rgba_unmultiplied(37, 99, 235, 50 + (pulse * 55.0) as u8),
+    );
+    let fill = if pressed {
+        ACCENT_DARK
+    } else if hovered {
+        Color32::from_rgb(29, 78, 216)
+    } else {
+        ACCENT
+    };
+    painter.rect_filled(rect, egui::CornerRadius::same(10), fill);
+    // 右上角的小亮点跟着呼吸，提醒有新版本
+    let dot = egui::pos2(rect.right() - 11.0, rect.top() + 9.0);
+    painter.circle_filled(
+        dot,
+        2.6 + pulse * 0.9,
+        Color32::from_rgba_unmultiplied(255, 255, 255, (180.0 + pulse * 75.0) as u8),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "发现更新",
+        FontId::new(14.0, egui::FontFamily::Proportional),
+        Color32::WHITE,
+    );
+    resp
+}
+
+fn update_progress_bar(ui: &mut egui::Ui, fraction: f32, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width.max(40.0), 16.0),
+        egui::Sense::hover(),
+    );
+    let corner = egui::CornerRadius::same(8);
+    let painter = ui.painter();
+    painter.rect_filled(rect, corner, Color32::from_rgb(226, 232, 240));
+    let f = fraction.clamp(0.0, 1.0);
+    if f > 0.0 {
+        let mut fill = rect;
+        fill.set_width((rect.width() * f).max(2.0));
+        painter.rect_filled(fill, corner, ACCENT);
+    }
+}
+
+fn format_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{} 小时 {} 分", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{} 分 {} 秒", secs / 60, secs % 60)
+    } else {
+        format!("{} 秒", secs.max(1))
+    }
+}
+
+fn format_iso_date_short(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return "未知".to_string();
+    }
+    let prefix: String = s.chars().take(10).collect();
+    if prefix.len() == 10 && prefix.as_bytes()[4] == b'-' && prefix.as_bytes()[7] == b'-' {
+        prefix
+    } else {
+        s.to_string()
+    }
+}
+
+fn reveal_in_explorer(path: &Path) {
+    let arg = format!("/select,\"{}\"", path.display());
+    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
 }
 
 fn primary_button(text: &str, min_w: f32) -> egui::Button<'static> {

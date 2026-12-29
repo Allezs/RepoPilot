@@ -1724,6 +1724,455 @@ pub fn latest_release_tag(token: &str, repo_full_name: &str) -> Result<Option<St
     }
 }
 
+// ---------------------------------------------------------------------------
+// 软件自身的版本更新：读取 Allezs/RepoPilot 的 Releases，并下载最新安装包
+// ---------------------------------------------------------------------------
+
+/// 软件自己的 GitHub 仓库。发布新版本时把 RepoPilot.exe 作为 Release 附件上传到这里，
+/// 旧版本启动时就会检测到新版本并提示更新。
+pub const APP_UPDATE_REPO: &str = "Allezs/RepoPilot";
+
+#[derive(Clone, Debug)]
+pub struct AppUpdateAsset {
+    pub name: String,
+    pub size: u64,
+    pub download_url: String,
+    pub digest: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppUpdateInfo {
+    pub tag_name: String,
+    /// 去掉开头的 v 之后的版本号，例如 0.30.0
+    pub new_version: String,
+    pub current_version: String,
+    pub title: String,
+    pub notes: String,
+    pub html_url: String,
+    pub published_at: String,
+    /// Release 里的 Windows 安装包（优先 RepoPilot.exe）
+    pub asset: Option<AppUpdateAsset>,
+}
+
+#[derive(Clone, Debug)]
+struct AppRelease {
+    tag_name: String,
+    title: String,
+    notes: String,
+    html_url: String,
+    published_at: String,
+    assets: Vec<AppUpdateAsset>,
+}
+
+/// 去掉版本标签开头的 v / V
+pub fn normalize_version_label(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(|c| c == 'v' || c == 'V')
+        .trim()
+        .to_string()
+}
+
+fn version_parts(raw: &str) -> Vec<u64> {
+    let normalized = normalize_version_label(raw);
+    let core = normalized
+        .split(|c| c == '-' || c == '+')
+        .next()
+        .unwrap_or(normalized.as_str());
+    let mut parts = Vec::new();
+    for seg in core.split('.') {
+        let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+        parts.push(digits.parse::<u64>().unwrap_or(0));
+    }
+    if parts.is_empty() {
+        parts.push(0);
+    }
+    parts
+}
+
+/// candidate 是否比 current 新（按点分隔的数字逐段比较，v0.30.0 和 0.30.0 等价）
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let a = version_parts(candidate);
+    let b = version_parts(current);
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+fn pick_windows_asset(assets: &[AppUpdateAsset]) -> Option<AppUpdateAsset> {
+    if let Some(exact) = assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("RepoPilot.exe"))
+    {
+        return Some(exact.clone());
+    }
+    if let Some(preferred) = assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.contains("repopilot") && lower.ends_with(".exe")
+    }) {
+        return Some(preferred.clone());
+    }
+    assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        .cloned()
+}
+
+fn skip_json_value_bytes(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= len {
+        return i;
+    }
+    match bytes[i] {
+        b'"' => {
+            i += 1;
+            let mut escaped = false;
+            while i < len {
+                let b = bytes[i];
+                i += 1;
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    break;
+                }
+            }
+            i
+        }
+        b'{' | b'[' => {
+            let open = bytes[i];
+            let close = if open == b'{' { b'}' } else { b']' };
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut escaped = false;
+            while i < len {
+                let b = bytes[i];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            i
+        }
+        _ => {
+            while i < len && bytes[i] != b',' && bytes[i] != b'}' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i
+        }
+    }
+}
+
+/// 只读取 JSON 根对象里的第一层字段（跳过数组 / 嵌套对象里的同名 "name" 等字段）
+fn top_level_json_field<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i] != b'{' {
+        i += 1;
+    }
+    if i >= len {
+        return None;
+    }
+    i += 1;
+    loop {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'}' {
+            break;
+        }
+        if bytes[i] != b'"' {
+            break;
+        }
+        let key_quote_start = i;
+        i += 1;
+        let mut escaped = false;
+        while i < len {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let key_raw = &text[key_quote_start..=i];
+        let key = parse_json_string(key_raw);
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b':' {
+            break;
+        }
+        i += 1;
+        let mut vs = i;
+        while vs < len && bytes[vs].is_ascii_whitespace() {
+            vs += 1;
+        }
+        let value_end = skip_json_value_bytes(bytes, vs);
+        if let Some(k) = key {
+            if k == wanted {
+                return Some(&text[vs..value_end.min(len)]);
+            }
+        }
+        i = value_end;
+    }
+    None
+}
+
+fn top_level_json_string(text: &str, key: &str) -> Option<String> {
+    let raw = top_level_json_field(text, key)?.trim_start();
+    if !raw.starts_with('"') {
+        return None;
+    }
+    parse_json_string(raw)
+}
+
+fn parse_app_release(body: &str) -> Option<AppRelease> {
+    let tag_name = top_level_json_string(body, "tag_name")?.trim().to_string();
+    if tag_name.is_empty() {
+        return None;
+    }
+    let title = top_level_json_string(body, "name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| tag_name.clone());
+    let notes = top_level_json_string(body, "body").unwrap_or_default();
+    let html_url = top_level_json_string(body, "html_url").unwrap_or_default();
+    let published_at = top_level_json_string(body, "published_at").unwrap_or_default();
+    let mut assets = Vec::new();
+    if let Some(raw_assets) = top_level_json_field(body, "assets") {
+        let raw_assets = raw_assets.trim();
+        if let Some(inner) = raw_assets
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            for a in top_level_json_objects(inner) {
+                let Some(name) = json_get_string(a, "name") else {
+                    continue;
+                };
+                let Some(download_url) = json_get_string(a, "browser_download_url") else {
+                    continue;
+                };
+                if name.trim().is_empty() || download_url.trim().is_empty() {
+                    continue;
+                }
+                assets.push(AppUpdateAsset {
+                    name: name.trim().to_string(),
+                    size: json_get_u64(a, "size").unwrap_or(0),
+                    download_url: download_url.trim().to_string(),
+                    digest: json_get_string(a, "digest").filter(|d| !d.trim().is_empty()),
+                });
+            }
+        }
+    }
+    Some(AppRelease {
+        tag_name,
+        title,
+        notes,
+        html_url,
+        published_at,
+        assets,
+    })
+}
+
+/// 检查软件自己的公开仓库最新 Release 是否比当前版本新。
+/// 不需要登录（公开仓库匿名可读）；没有新版本或还没发布过 Release 时返回 None。
+pub fn check_app_update() -> Result<Option<AppUpdateInfo>, String> {
+    let url = format!(
+        "{}/repos/{}/releases/latest",
+        api_base(),
+        APP_UPDATE_REPO
+    );
+    let res = api_request("GET", &url, None, None)?;
+    if res.status == 404 {
+        return Ok(None);
+    }
+    if res.status != 200 {
+        return Err(api_fail(res.status, &res.body, "检查软件更新"));
+    }
+    let rel = parse_app_release(&res.body)
+        .ok_or_else(|| "GitHub 返回的新版本信息看不懂。".to_string())?;
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    if !is_newer_version(&rel.tag_name, &current_version) {
+        return Ok(None);
+    }
+    let asset = pick_windows_asset(&rel.assets);
+    Ok(Some(AppUpdateInfo {
+        new_version: normalize_version_label(&rel.tag_name),
+        tag_name: rel.tag_name,
+        current_version,
+        title: rel.title,
+        notes: rel.notes,
+        html_url: rel.html_url,
+        published_at: rel.published_at,
+        asset,
+    }))
+}
+
+/// 下载软件自己的更新安装包。`progress` 会按已下载字节数被反复调用，
+/// `cancel` 置为 true 时中止下载并返回 `CANCELLED_ERROR`。
+/// 下载完成后会校验大小、SHA-256（如果 GitHub 提供了摘要）和 exe 文件头。
+pub fn download_app_update<F>(
+    url: &str,
+    dest: &std::path::Path,
+    expected_size: u64,
+    expected_digest: Option<&str>,
+    mut progress: F,
+    cancel: std::sync::Arc<AtomicBool>,
+) -> Result<(), String>
+where
+    F: FnMut(u64),
+{
+    use std::io::Read;
+    use std::process::Stdio;
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建更新文件夹：{}", e))?;
+    }
+    let _ = fs::remove_file(dest);
+
+    let mut cmd = hidden_command("curl.exe");
+    cmd.arg("-sS")
+        .arg("-L")
+        .arg("--fail")
+        .arg("--retry")
+        .arg("2")
+        .arg("--retry-delay")
+        .arg("1")
+        .arg("--connect-timeout")
+        .arg("20")
+        .arg("--max-time")
+        .arg("1800")
+        .arg("-H")
+        .arg("User-Agent: GitHubPublisher")
+        .arg("-o")
+        .arg(dest)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "系统里找不到 curl.exe，无法下载更新。请使用 Windows 10 或 Windows 11。".to_string()
+        } else {
+            format!("无法开始下载更新：{}", e)
+        }
+    })?;
+
+    let mut last_reported = 0u64;
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(dest);
+            return Err(CANCELLED_ERROR.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let len = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+                if len != last_reported {
+                    last_reported = len;
+                    progress(len);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(90));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(dest);
+                return Err(format!("下载更新失败：{}", e));
+            }
+        }
+    };
+
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    if !status.success() {
+        let _ = fs::remove_file(dest);
+        let code = status.code().unwrap_or(-1);
+        return Err(if code == 22 {
+            "下载失败：GitHub 上的安装包可能已经被删除，或者当前无法访问。请稍后重试，或打开 Release 页面手动下载。".into()
+        } else if code == 28 {
+            "下载超时了，请检查网络后重试。".into()
+        } else if code == 6 || code == 7 {
+            "连不上下载服务器，请检查网络或代理设置后重试。".into()
+        } else if stderr.trim().is_empty() {
+            format!("下载更新失败（curl 错误码 {}）。", code)
+        } else {
+            format!("下载更新失败：{}", stderr.trim())
+        });
+    }
+
+    let actual_size = fs::metadata(dest)
+        .map_err(|e| format!("下载完成但找不到安装包：{}", e))?
+        .len();
+    if actual_size == 0 {
+        let _ = fs::remove_file(dest);
+        return Err("下载到的安装包是空的，请稍后重试。".into());
+    }
+    if expected_size > 0 && actual_size != expected_size {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "下载的文件大小和 GitHub 上记录的不一致（应为 {}，实际 {}），已删除损坏的文件，请重试。",
+            expected_size, actual_size
+        ));
+    }
+    if let Some(expected) = expected_digest.and_then(normalize_sha256_digest) {
+        let actual = sha256_file_hex(dest, "新版本安装包")?;
+        if actual != expected {
+            let _ = fs::remove_file(dest);
+            return Err("下载文件的 SHA-256 校验值不对，文件可能不完整，已删除损坏的文件，请重试。".into());
+        }
+    }
+    let mut magic = [0u8; 2];
+    let ok_magic = fs::File::open(dest)
+        .ok()
+        .map(|mut f| f.read_exact(&mut magic).is_ok() && &magic == b"MZ")
+        .unwrap_or(false);
+    if !ok_magic {
+        let _ = fs::remove_file(dest);
+        return Err("下载到的文件不是 Windows 程序，请稍后重试，或打开 Release 页面手动下载。".into());
+    }
+    progress(actual_size);
+    Ok(())
+}
+
 /// 在已有仓库里创建一个正式 Release（draft=false，别人马上能看到）。
 pub fn create_release(
     token: &str,
@@ -2414,6 +2863,9 @@ pub fn check_release_duplicates(
 mod tests {
     use super::*;
 
+    /// 测试里会临时改动 GHPUB_GITHUB_API，串行执行避免多个测试互相抢环境变量
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn json_and_scope_parsing() {
         let body = r#"{"login":"octo-cat","id":1,"name":"Octo \"Cat\"","html_url":"https://github.com/octo-cat"}"#;
@@ -2532,6 +2984,7 @@ mod tests {
         use std::io::Write;
         use std::net::TcpListener;
 
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         // 预期请求：检查仓库(GET)、创建仓库(POST)、3 个 blob（2 个文件 + .gitignore）、tree、commit、ref、
@@ -2844,5 +3297,122 @@ mod tests {
         );
         assert!(records[0].assets[1].digest.is_none());
         assert!(records[1].assets.is_empty());
+    }
+
+    #[test]
+    fn update_version_compare_and_release_parse() {
+        assert!(is_newer_version("v0.30.0", "0.29.5"));
+        assert!(is_newer_version("1.0.0", "0.30.9"));
+        assert!(!is_newer_version("v0.30.0", "0.30.0"));
+        assert!(!is_newer_version("0.29.9", "0.30.0"));
+        assert!(is_newer_version("0.30.0-beta.1", "0.29.5"));
+        assert_eq!(normalize_version_label(" v0.30.0 "), "0.30.0");
+        let body = r#"{
+          "tag_name":"v9.9.9",
+          "name":"GitHub一键发布 v9.9.9",
+          "body":"[9.9.9]\n修复了一些问题",
+          "html_url":"https://github.com/Allezs/RepoPilot/releases/tag/v9.9.9",
+          "published_at":"2026-12-29T02:17:07Z",
+          "assets":[
+            {"name":"notes.txt","size":12,"browser_download_url":"https://example.com/notes.txt","digest":null},
+            {"name":"RepoPilot.exe","size":12345,"browser_download_url":"https://example.com/RepoPilot.exe","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+          ]
+        }"#;
+        let rel = parse_app_release(body).unwrap();
+        assert_eq!(rel.tag_name, "v9.9.9");
+        assert_eq!(rel.title, "GitHub一键发布 v9.9.9");
+        assert!(rel.notes.contains("修复了一些问题"));
+        let asset = pick_windows_asset(&rel.assets).unwrap();
+        assert_eq!(asset.name, "RepoPilot.exe");
+        assert_eq!(asset.size, 12345);
+        assert_eq!(asset.download_url, "https://example.com/RepoPilot.exe");
+        assert!(asset.digest.is_some());
+
+        // 即使 assets 排在 name 前面，也要取顶层 Release 标题而不是附件文件名
+        let reordered = r#"{
+          "assets":[{"name":"RepoPilot.exe","size":10,"browser_download_url":"https://example.com/RepoPilot.exe"}],
+          "name":"正确的发布标题",
+          "tag_name":"v9.9.9",
+          "body":"说明",
+          "html_url":"https://example.com/release"
+        }"#;
+        let rel2 = parse_app_release(reordered).unwrap();
+        assert_eq!(rel2.title, "正确的发布标题");
+        assert_eq!(rel2.assets.len(), 1);
+        assert_eq!(rel2.assets[0].name, "RepoPilot.exe");
+    }
+
+    #[test]
+    fn app_update_check_and_download_against_mock_server() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let exe_data = b"MZ-fake-new-version-payload-0123456789".to_vec();
+        let digest = format!("sha256:{}", sha256_bytes_hex(&exe_data));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = exe_data.clone();
+        let release_json = format!(
+            r#"{{"tag_name":"v9.9.9","name":"GitHub一键发布 v9.9.9","body":"更新说明","html_url":"https://github.com/Allezs/RepoPilot/releases/tag/v9.9.9","published_at":"2026-12-29T02:17:07Z","assets":[{{"name":"RepoPilot.exe","size":{},"browser_download_url":"http://127.0.0.1:{}/RepoPilot.exe","digest":"{}"}}]}}"#,
+            exe_data.len(),
+            port,
+            digest
+        );
+        let server = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (head, _body) = read_http(&mut stream);
+                let first = head.lines().next().unwrap_or("");
+                let _ = i;
+                if first.starts_with("GET /repos/Allezs/RepoPilot/releases/latest ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        release_json.len(),
+                        release_json
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if first.starts_with("GET /RepoPilot.exe ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&payload);
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        std::env::set_var("GHPUB_GITHUB_API", format!("http://127.0.0.1:{}", port));
+        let info = check_app_update().unwrap().expect("应该检测到新版本");
+        assert_eq!(info.new_version, "9.9.9");
+        assert_eq!(info.current_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.title, "GitHub一键发布 v9.9.9");
+        assert_eq!(info.notes, "更新说明");
+        let asset = info.asset.unwrap();
+        assert_eq!(asset.name, "RepoPilot.exe");
+
+        let root = std::env::temp_dir().join(format!("ghpub_update_dl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dest = root.join("RepoPilot_v9.9.9.exe");
+        let mut last_bytes = 0u64;
+        download_app_update(
+            &asset.download_url,
+            &dest,
+            asset.size,
+            asset.digest.as_deref(),
+            |b| last_bytes = b,
+            std::sync::Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), exe_data);
+        assert_eq!(last_bytes, exe_data.len() as u64);
+        let _ = fs::remove_dir_all(&root);
+        std::env::remove_var("GHPUB_GITHUB_API");
+        server.join().unwrap();
     }
 }
