@@ -306,6 +306,68 @@ pub fn save_last_folder(root: &Path) {
     let _ = std::fs::write(last_folder_path(), root.display().to_string());
 }
 
+/// 第 1 步文件夹历史记录最多保留多少条
+const FOLDER_HISTORY_MAX: usize = 12;
+
+fn folder_history_path() -> PathBuf {
+    config_dir().join("folder_history.txt")
+}
+
+/// 读取选择过的文件夹历史记录（最近使用的排在最前面）。
+/// 只返回当前仍然存在、并且文件夹根目录里带有仓库识别文件的文件夹。
+pub fn load_folder_history() -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(folder_history_path()) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let raw = line.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(raw);
+        let key = key_of(&path);
+        if !seen.insert(key) {
+            continue;
+        }
+        if path.is_dir() && load_repo_marker(&path).is_some() {
+            out.push(path);
+            if out.len() >= FOLDER_HISTORY_MAX {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 把一个文件夹记进历史记录：只有根目录里存在仓库识别文件的文件夹才会被记录。
+/// 最近使用的排在最前面，重复的会移到最前面，最多保留 12 条。
+pub fn record_folder_history(root: &Path) {
+    if !root.is_dir() || load_repo_marker(root).is_none() {
+        return;
+    }
+    let key = key_of(root);
+    let mut list: Vec<PathBuf> = load_folder_history()
+        .into_iter()
+        .filter(|p| key_of(p) != key)
+        .collect();
+    if list.len() >= FOLDER_HISTORY_MAX {
+        list.truncate(FOLDER_HISTORY_MAX - 1);
+    }
+    list.insert(0, root.to_path_buf());
+    let dir = config_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let mut out = String::new();
+    for p in &list {
+        out.push_str(&p.display().to_string());
+        out.push('\n');
+    }
+    let _ = std::fs::write(folder_history_path(), out);
+}
+
 /// 文件夹路径统一成小写 + 正斜杠，作为查找用的键（Windows 路径不区分大小写）
 fn key_of(root: &Path) -> String {
     root.to_string_lossy()
@@ -590,6 +652,27 @@ mod tests {
         assert!(save_window_size(1200, 900).is_ok());
         assert!(save_window_size(1200, 900).is_ok());
         assert_eq!(load_window_size(), Some((1200, 900)));
+
+        // 文件夹历史记录：只记录根目录带仓库识别文件的文件夹，最近使用的排最前
+        let hist_a = tmp.join("hist_a");
+        let hist_b = tmp.join("hist_b");
+        let no_marker = tmp.join("no_marker");
+        for d in [&hist_a, &hist_b, &no_marker] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        assert!(write_repo_marker_if_needed(&hist_a, "Allezs/RepoA", "", "main").unwrap());
+        assert!(write_repo_marker_if_needed(&hist_b, "Allezs/RepoB", "", "main").unwrap());
+        record_folder_history(&no_marker);
+        assert!(load_folder_history().is_empty());
+        record_folder_history(&hist_a);
+        record_folder_history(&hist_b);
+        assert_eq!(load_folder_history(), vec![hist_b.clone(), hist_a.clone()]);
+        // 再次使用旧文件夹会移到最前面，不产生重复
+        record_folder_history(&hist_a);
+        assert_eq!(load_folder_history(), vec![hist_a.clone(), hist_b.clone()]);
+        // 识别文件被删掉后，历史列表里不再显示
+        std::fs::remove_file(hist_b.join(REPO_MARKER_FILE)).unwrap();
+        assert_eq!(load_folder_history(), vec![hist_a.clone()]);
 
         std::env::remove_var("GHPUB_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&tmp);

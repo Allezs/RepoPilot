@@ -28,7 +28,9 @@ const CARD_BORDER: Color32 = Color32::from_rgb(226, 232, 240);
 const SOFT_BG: Color32 = Color32::from_rgb(247, 249, 252);
 const TEXT_MAIN: Color32 = Color32::from_rgb(15, 23, 42);
 const TEXT_SUB: Color32 = Color32::from_rgb(92, 108, 132);
+const TEXT_MUTED: Color32 = Color32::from_rgb(122, 137, 160);
 const CARD_SHADOW: Color32 = Color32::from_rgba_premultiplied(15, 23, 42, 10);
+const CARD_HOVER_BORDER: Color32 = Color32::from_rgb(203, 213, 225);
 const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 const GREEN_STRONG: Color32 = Color32::from_rgb(21, 128, 61);
 const GREEN_SOFT: Color32 = Color32::from_rgb(240, 253, 244);
@@ -314,26 +316,27 @@ fn setup_style(ctx: &egui::Context) {
         .text_styles
         .insert(TextStyle::Monospace, FontId::monospace(13.0));
 
-    style.spacing.item_spacing = egui::vec2(10.0, 6.0);
-    style.spacing.button_padding = egui::vec2(14.0, 6.0);
-    style.spacing.interact_size = egui::vec2(40.0, 34.0);
+    style.spacing.item_spacing = egui::vec2(10.0, 7.0);
+    style.spacing.button_padding = egui::vec2(15.0, 7.0);
+    style.spacing.interact_size = egui::vec2(42.0, 36.0);
+    style.spacing.text_edit_width = 220.0;
 
     let mut visuals = egui::Visuals::light();
     visuals.panel_fill = BG;
     visuals.window_fill = Color32::WHITE;
     visuals.window_stroke = egui::Stroke::new(1.0, CARD_BORDER);
-    visuals.extreme_bg_color = Color32::from_rgb(248, 250, 253);
+    visuals.extreme_bg_color = Color32::from_rgb(250, 252, 255);
     visuals.faint_bg_color = SOFT_BG;
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
     visuals.hyperlink_color = ACCENT;
-    let radius = egui::CornerRadius::same(9);
+    let radius = egui::CornerRadius::same(10);
     visuals.widgets.inactive.corner_radius = radius;
     visuals.widgets.hovered.corner_radius = radius;
     visuals.widgets.active.corner_radius = radius;
     visuals.widgets.open.corner_radius = radius;
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(241, 245, 249);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(241, 245, 249);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(248, 250, 253);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(248, 250, 253);
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(239, 246, 255);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(226, 238, 255);
     visuals.widgets.active.weak_bg_fill = Color32::from_rgb(203, 213, 225);
@@ -341,6 +344,7 @@ fn setup_style(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT_BORDER);
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, ACCENT);
     visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, ACCENT_BORDER);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, CARD_BORDER);
     style.visuals = visuals;
     ctx.set_style_of(egui::Theme::Light, style.clone());
     ctx.set_global_style(style);
@@ -614,6 +618,8 @@ struct ImportPlan {
 
 struct App {
     path_input: String,
+    /// 第 1 步文件夹历史下拉栏是否展开
+    folder_history_open: bool,
     report: Option<ScanReport>,
     error: Option<String>,
     scanning: bool,
@@ -834,6 +840,7 @@ impl App {
         let (update_tx, update_rx) = channel();
         Self {
             path_input,
+            folder_history_open: false,
             auto_scan,
             report: None,
             error: startup_error,
@@ -1178,6 +1185,7 @@ impl App {
             &format!("https://github.com/{}", full),
             &self.edit_branch,
         );
+        store::record_folder_history(&local_root);
         let token = self.token_input.trim().to_string();
         if token.is_empty() {
             return;
@@ -1230,6 +1238,7 @@ impl App {
             &format!("https://github.com/{}", full),
             &self.edit_branch,
         );
+        store::record_folder_history(&local_root);
         if let Some(cmp) = &self.edit_compare {
             if cmp.repo_full.eq_ignore_ascii_case(&full)
                 && cmp.local_root == local_root
@@ -2891,6 +2900,8 @@ impl App {
                     &repo.html_url,
                     &repo.default_branch,
                 );
+                // 刚写入仓库识别文件的文件夹也记进第 1 步历史记录
+                store::record_folder_history(&root);
                 Ok((repo.full_name, repo.html_url))
             })();
             match res {
@@ -2935,6 +2946,9 @@ impl App {
         if self.scanning {
             return;
         }
+        self.folder_history_open = false;
+        // 选择过且根目录带仓库识别文件的文件夹，记进第 1 步历史下拉栏
+        store::record_folder_history(&path);
         self.scanning_name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -3496,22 +3510,24 @@ impl App {
     }
 
     fn draw_pick_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut history_btn_rect: Option<egui::Rect> = None;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("第 1 步：选择要发布的软件文件夹")
+                RichText::new("第 1 步 · 选择软件文件夹")
                     .size(15.5)
                     .strong()
                     .color(TEXT_MAIN),
             );
             ui.label(
-                RichText::new("选中软件的根目录（里面放着 Cargo.toml、package.json、src 等文件或文件夹）。程序会先扫描一遍，再告诉你上传什么。")
-                    .size(12.5)
+                RichText::new("选中软件根目录（里面有 Cargo.toml、package.json、src 等文件或文件夹）。扫描完成后会列出上传清单，由你确认后再上传。")
+                    .size(12.8)
                     .color(TEXT_SUB),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let buttons_w = 246.0;
+                // 输入框右侧先留出历史下拉按钮（36 + 间距 10）的位置
+                let buttons_w = 246.0 + 46.0;
                 let edit_w = (ui.available_width() - buttons_w).max(200.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.path_input)
@@ -3522,6 +3538,75 @@ impl App {
                 );
                 let enter_pressed =
                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                // 历史文件夹下拉按钮：放在输入框和「选择文件夹…」之间
+                let hist_enabled = !self.scanning;
+                let (hrect, hresp) = ui.allocate_exact_size(
+                    egui::vec2(36.0, 36.0),
+                    if hist_enabled {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
+                );
+                let hovered = hist_enabled && hresp.hovered();
+                let open = self.folder_history_open;
+                let fill = if !hist_enabled {
+                    SOFT_BG
+                } else if hovered || open {
+                    ACCENT_SOFT
+                } else {
+                    Color32::WHITE
+                };
+                let stroke_color = if open || hovered {
+                    ACCENT_BORDER
+                } else {
+                    CARD_BORDER
+                };
+                ui.painter().rect(
+                    hrect,
+                    egui::CornerRadius::same(9),
+                    fill,
+                    egui::Stroke::new(1.0, stroke_color),
+                    egui::StrokeKind::Inside,
+                );
+                let tri_color = if !hist_enabled {
+                    TEXT_MUTED
+                } else if open || hovered {
+                    ACCENT_DARK
+                } else {
+                    TEXT_MAIN
+                };
+                let c = hrect.center();
+                let tri = if open {
+                    vec![
+                        egui::pos2(c.x - 4.5, c.y + 2.5),
+                        egui::pos2(c.x + 4.5, c.y + 2.5),
+                        egui::pos2(c.x, c.y - 3.0),
+                    ]
+                } else {
+                    vec![
+                        egui::pos2(c.x - 4.5, c.y - 2.5),
+                        egui::pos2(c.x + 4.5, c.y - 2.5),
+                        egui::pos2(c.x, c.y + 3.0),
+                    ]
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    tri,
+                    tri_color,
+                    egui::Stroke::NONE,
+                ));
+                let hresp = if hist_enabled {
+                    hresp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("打开历史文件夹列表（只记录带仓库识别文件的文件夹）")
+                } else {
+                    hresp.on_hover_text("正在扫描，请稍等")
+                };
+                if hresp.clicked() && hist_enabled {
+                    self.folder_history_open = !self.folder_history_open;
+                }
+                history_btn_rect = Some(hrect);
 
                 let pick_clicked = ui
                     .add_enabled(
@@ -3534,6 +3619,7 @@ impl App {
                     .clicked();
 
                 if pick_clicked {
+                    self.folder_history_open = false;
                     let mut dlg = rfd::FileDialog::new().set_title("选择软件所在的文件夹");
                     let cur = self.path_input.trim().to_string();
                     if !cur.is_empty() && Path::new(&cur).is_dir() {
@@ -3545,16 +3631,124 @@ impl App {
                         self.start_scan(dir, ctx);
                     }
                 } else if rescan_clicked || enter_pressed {
+                    self.folder_history_open = false;
                     self.scan_from_input(ctx);
                 }
             });
             ui.add_space(2.0);
             ui.label(
-                RichText::new("也可以直接把文件夹拖进窗口 · 扫描只读取文件列表和文本内容，不会改动或删除你的源码；认出对应的 GitHub 仓库后，会在文件夹里保存一个仓库识别文件（不会上传）")
+                RichText::new("也可以把文件夹直接拖进窗口 · 扫描只读不改；认出对应仓库后，会在文件夹里保存一个不会上传的识别文件。")
                     .size(12.0)
-                    .color(TEXT_SUB),
+                    .color(TEXT_MUTED),
             );
         });
+        if self.folder_history_open {
+            if let Some(rect) = history_btn_rect {
+                self.draw_folder_history_popup(ctx, rect);
+            }
+        }
+    }
+
+    /// 画第 1 步的历史文件夹下拉栏：只列出根目录里带仓库识别文件、且当前存在的文件夹
+    fn draw_folder_history_popup(&mut self, ctx: &egui::Context, anchor: egui::Rect) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.folder_history_open = false;
+            return;
+        }
+        let history = store::load_folder_history();
+        let screen = ctx.content_rect();
+        let popup_w = 480.0_f32.min((screen.width() - 24.0).max(260.0));
+        let x = (anchor.right() - popup_w).max(screen.left() + 12.0);
+        let y = anchor.bottom() + 6.0;
+        let mut chosen: Option<PathBuf> = None;
+        let area = egui::Area::new(egui::Id::unique("folder_history_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(x, y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(egui::Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .shadow(soft_shadow())
+                    .show(ui, |ui| {
+                        let inner_w = popup_w - 24.0;
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("历史文件夹")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(TEXT_MAIN),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("只记录带仓库识别文件的文件夹")
+                                            .size(11.2)
+                                            .color(TEXT_MUTED),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        if history.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("还没有可用的历史记录")
+                                    .size(12.8)
+                                    .strong()
+                                    .color(TEXT_MAIN),
+                            );
+                            ui.label(
+                                RichText::new("选择并扫描过、而且文件夹根目录里带有仓库识别文件（.ghpublisher-repo.txt）的文件夹，会自动出现在这里。")
+                                    .size(11.8)
+                                    .color(TEXT_SUB),
+                            );
+                            ui.add_space(6.0);
+                        } else {
+                            // 提前给列表留出准确高度：1~5 条按实际条数撑开，超过 5 条滚动查看。
+                            // 不能只依赖 ScrollArea 自己收缩，否则下拉栏会把后面的记录裁掉。
+                            let list_h = (history.len() as f32 * 48.0).min(240.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, list_h),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("folder_history_scroll")
+                                        .max_height(list_h)
+                                        .min_scrolled_height(list_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            for path in &history {
+                                                let row_w = ui.available_width();
+                                                if folder_history_row(ui, path, row_w).clicked() {
+                                                    chosen = Some(path.clone());
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                        }
+                    });
+            });
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .map(|p| !area.response.rect.contains(p) && !anchor.contains(p))
+                    .unwrap_or(false)
+        });
+        if let Some(path) = chosen {
+            self.folder_history_open = false;
+            self.path_input = path.display().to_string();
+            self.tab = Tab::Upload;
+            self.start_scan(path, ctx);
+        } else if clicked_outside {
+            self.folder_history_open = false;
+        }
     }
 
     /// 第 3 步：登录 GitHub（粘贴个人访问令牌，软件验证后保存在本机）
@@ -3611,19 +3805,19 @@ impl App {
                 }
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("下一步：点「下一步：创建仓库并上传 →」，填写仓库名即可一键创建仓库并上传文件。也可以点「返回确认清单」继续调整要上传的文件。")
+                    RichText::new("下一步：点底部「下一步：创建仓库并上传」，填写仓库名即可创建仓库并上传文件。")
                         .size(13.5)
                         .color(TEXT_MAIN),
                 );
             } else {
                 ui.label(
-                    RichText::new("登录 GitHub 只需要做一次")
+                    RichText::new("登录 GitHub（只需要做一次）")
                         .size(15.5)
                         .strong()
                         .color(TEXT_MAIN),
                 );
                 ui.label(
-                    RichText::new("软件需要你的授权，才能替你创建仓库、上传文件。授权用的是 GitHub 的「个人访问令牌」：令牌会加密保存在这台电脑上，只用来向 GitHub 发起授权请求，不会写进你的软件文件夹，也不会随源码上传。")
+                    RichText::new("软件需要授权才能创建仓库和上传文件。令牌用 Windows 加密保存在本机，不会写进源码，也不会随项目上传。")
                         .size(13.0)
                         .color(TEXT_SUB),
                 );
@@ -3631,30 +3825,26 @@ impl App {
                 notice_frame(ACCENT_SOFT, ACCENT_BORDER).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new("跟着下面 4 步做")
+                        RichText::new("第一次登录？按下面 4 步生成令牌")
                             .size(13.5)
                             .strong()
                             .color(TEXT_MAIN),
                     );
-                    ui.add_space(3.0);
-                    for t in [
-                        "1. 点下面蓝色按钮，浏览器会打开 GitHub 的「新建令牌」页面（没登录 GitHub 的话先登录）。",
-                        "2. 「Expiration / 到期时间」建议选 90 days（90 天）：到期后软件会提示重新生成；如果嫌麻烦，也可以选「No expiration / 永不过期」（页面有这一项的话）。",
-                        "3. 页面往下滑，确认「Select scopes / 选择权限」里勾上了 repo（仓库）；其他不用勾。",
-                        "4. 滑到最下面，点绿色按钮「Generate token」；复制生成的令牌（通常以 ghp_ 或 github_pat_ 开头），回到这里粘贴，再点「验证并登录」。",
-                    ] {
-                        ui.label(RichText::new(t).size(13.0).color(TEXT_MAIN));
-                    }
+                    ui.add_space(4.0);
+                    numbered_step(ui, "1", None, "点下面的「打开 GitHub 令牌页面」，登录你的 GitHub 账号。");
+                    numbered_step(ui, "2", None, "Expiration（到期时间）选 90 days；也可以选 No expiration。");
+                    numbered_step(ui, "3", None, "在 Select scopes（权限）里勾选 repo，其他不用勾。");
+                    numbered_step(ui, "4", None, "滑到页面底部点「Generate token」，复制生成的令牌，粘贴到下面。");
                 });
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(primary_button("打开 GitHub 令牌页面", 176.0)).clicked() {
+                    if ui.add(primary_button("打开 GitHub 令牌页面", 184.0)).clicked() {
                         open_url = Some(TOKEN_URL.to_string());
                     }
                     ui.label(
-                        RichText::new("令牌留在自己电脑上，随时可以点「退出登录」清掉；不放心也可以去 GitHub 设置里删除这个令牌。")
+                        RichText::new("令牌只保存在本机，随时可以点「退出登录」清除。")
                             .size(12.0)
-                            .color(TEXT_SUB),
+                            .color(TEXT_MUTED),
                     );
                 });
                 if let Some(note) = &self.login_note {
@@ -3663,7 +3853,7 @@ impl App {
                 }
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("把令牌粘贴到这里")
+                    RichText::new("粘贴个人访问令牌")
                         .size(13.5)
                         .strong()
                         .color(TEXT_MAIN),
@@ -3705,9 +3895,9 @@ impl App {
                     });
                 } else {
                     ui.label(
-                        RichText::new("提示：令牌只显示一次，关掉网页后就看不到了；如果忘了复制，重新生成一个即可。")
+                        RichText::new("提示：令牌只显示一次；如果忘了复制，重新生成一个即可。")
                             .size(12.0)
-                            .color(TEXT_SUB),
+                            .color(TEXT_MUTED),
                     );
                 }
             }
@@ -3845,25 +4035,25 @@ impl App {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("第 4 步：创建仓库并上传")
+                RichText::new("填写仓库信息")
                     .size(15.5)
                     .strong()
                     .color(TEXT_MAIN),
             );
             ui.label(
                 RichText::new(format!(
-                    "会在你的 GitHub 账号「{}」下新建一个仓库，并把「将上传」里的文件一次上传上去。上传只读取文件，不会改动或删除你的源码；上传完成后会在文件夹里保存一个仓库识别文件（不会上传）。",
+                    "会在账号「{}」下新建一个仓库，并上传「将上传」里的文件。上传只读取源码，不会改动本地文件；完成后会在文件夹里保存一个不会上传的仓库识别文件。",
                     user
                 ))
                 .size(13.0)
                 .color(TEXT_SUB),
             );
             ui.add_space(8.0);
-            notice_frame(SOFT_BG, CARD_BORDER).show(ui, |ui| {
+            notice_frame(ACCENT_SOFT, ACCENT_BORDER).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(format!(
-                        "这次会上传：{} 个文件（只上传「将上传」里的），共 {}",
+                        "本次会上传：{} 个文件 · 共 {}",
                         upload_n,
                         format_size(upload_bytes)
                     ))
@@ -3874,7 +4064,7 @@ impl App {
                 if opt_n > 0 {
                     ui.label(
                         RichText::new(format!(
-                            "「可上传」里的 {} 个文件不会上传。要一起上传，请先回到确认清单，点它们右边的「上传」加入「将上传」。",
+                            "「可上传」里的 {} 个文件不会上传；需要一起上传的话，请回确认清单把它们设为「必须上传」。",
                             opt_n
                         ))
                         .size(12.0)
@@ -3884,16 +4074,16 @@ impl App {
                 ui.label(
                     RichText::new(format!("来源文件夹：{}", root_display))
                         .size(12.0)
-                        .color(TEXT_SUB),
+                        .color(TEXT_MUTED),
                 );
                 ui.label(
                     RichText::new(if has_gi {
                         "会带上你文件夹里现有的 .gitignore。"
                     } else {
-                        "你文件夹里没有 .gitignore，软件会自动生成一份一起上传。"
+                        "文件夹里没有 .gitignore，软件会自动生成一份一起上传。"
                     })
                     .size(12.0)
-                    .color(TEXT_SUB),
+                    .color(TEXT_MUTED),
                 );
             });
 
@@ -3922,7 +4112,7 @@ impl App {
             }
 
             ui.add_space(10.0);
-            ui.label(RichText::new("仓库名").size(13.5).strong().color(TEXT_MAIN));
+            field_label(ui, "仓库名");
             ui.add_space(3.0);
             ui.horizontal(|ui| {
                 let edit_w = (ui.available_width() - 360.0).max(220.0);
@@ -3944,19 +4134,19 @@ impl App {
                 );
             });
             ui.label(
-                RichText::new("只能用英文、数字和 - _ .，不能有空格和中文；如果提示仓库已存在，换一个名字即可。")
+                RichText::new("只能用英文、数字和 - _ .，不能有空格和中文；提示仓库已存在时，换一个名字即可。")
                     .size(12.0)
-                    .color(TEXT_SUB),
+                    .color(TEXT_MUTED),
             );
 
             ui.add_space(10.0);
-            ui.label(RichText::new("谁能看到").size(13.5).strong().color(TEXT_MAIN));
+            field_label(ui, "谁能看到");
             ui.add_space(3.0);
-            ui.radio_value(&mut self.repo_private, false, "公开（推荐：别人能看到、下载，适合分享软件）");
-            ui.radio_value(&mut self.repo_private, true, "私有（只有你自己能看，别人打不开链接）");
+            ui.radio_value(&mut self.repo_private, false, "公开 · 别人能看到、下载（推荐，适合分享软件）");
+            ui.radio_value(&mut self.repo_private, true, "私有 · 只有你自己能看到，别人打不开链接");
 
             ui.add_space(10.0);
-            ui.label(RichText::new("仓库简介（选填）").size(13.5).strong().color(TEXT_MAIN));
+            field_label(ui, "仓库简介（选填）");
             ui.add_space(3.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.repo_desc)
@@ -4103,23 +4293,24 @@ impl App {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("第 5 步：发布Release")
+                RichText::new("填写发布信息")
                     .size(15.5)
                     .strong()
                     .color(TEXT_MAIN),
             );
             ui.label(
                 RichText::new(format!(
-                    "不会重新上传源码，也不会新建仓库。只在你的 GitHub 账号「{}」的已有仓库里创建一个 Release，并把安装包作为附件传上去；别人打开 Release 页面就能下载。",
+                    "不会重新上传源码，也不会新建仓库。只在账号「{}」的已有仓库里创建 Release 并上传安装包，别人打开 Release 页面就能下载。",
                     user
                 ))
                 .size(13.0)
                 .color(TEXT_SUB),
             );
             if self.report.is_none() {
+                ui.add_space(3.0);
                 ui.label(
-                    RichText::new("现在没有扫描本地文件夹也没关系：直接在下面选择账号里的仓库，再手动选择要上传的安装包文件即可。")
-                        .size(12.5)
+                    RichText::new("没有扫描本地文件夹也可以：直接选择账号里的仓库，再手动挑选安装包文件。")
+                        .size(12.8)
                         .color(ACCENT),
                 );
             }
@@ -4127,7 +4318,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
-                        "检测到这个文件夹上次上传到的仓库：{}（如果不对，可以在下面改仓库名）",
+                        "已识别上次上传到的仓库：{}（不对可在下面修改）",
                         saved
                     ))
                     .size(12.0)
@@ -4135,8 +4326,8 @@ impl App {
                 );
             }
 
-            ui.add_space(8.0);
-            ui.label(RichText::new("仓库名（GitHub 上已有的仓库）").size(13.5).strong().color(TEXT_MAIN));
+            ui.add_space(10.0);
+            field_label(ui, "仓库名（GitHub 上已有的仓库）");
             ui.add_space(3.0);
             ui.horizontal(|ui| {
                 let edit_w = (ui.available_width() - 360.0).max(200.0);
@@ -4289,13 +4480,13 @@ impl App {
                         .color(TEXT_SUB),
                 );
             }
-            ui.add_space(8.0);
-            ui.label(RichText::new("版本标签（例如 v0.8.4）").size(13.5).strong().color(TEXT_MAIN));
+            ui.add_space(10.0);
+            field_label(ui, "版本标签（必填）");
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.release_tag)
-                        .hint_text("v1.0.0")
+                        .hint_text("例如 v1.0.0")
                         .desired_width(170.0)
                         .align(egui::Align2::LEFT_CENTER),
                 );
@@ -4313,9 +4504,9 @@ impl App {
                     fetch_latest_tag = true;
                 }
                 ui.label(
-                    RichText::new("同一个版本标签不能重复发布；以后更新软件时换一个更大的版本号即可。")
+                    RichText::new("同一个版本标签不能重复发布；下次更新时换一个更大的版本号即可。")
                         .size(12.0)
-                        .color(TEXT_SUB),
+                        .color(TEXT_MUTED),
                 );
             });
             if let Some(note) = &self.latest_note {
@@ -4325,23 +4516,23 @@ impl App {
                 ui.label(RichText::new(format!("读取最新 Release 失败：{}", err)).size(12.0).color(RED));
             }
 
-            ui.add_space(8.0);
-            ui.label(RichText::new("发布标题（选填，不填就用版本标签）").size(13.5).strong().color(TEXT_MAIN));
+            ui.add_space(10.0);
+            field_label(ui, "发布标题（选填）");
             ui.add_space(3.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.release_title)
-                    .hint_text("例如：我的软件 v1.0.0")
+                    .hint_text("不填就用版本标签，例如：我的软件 v1.0.0")
                     .desired_width(f32::INFINITY)
                     .align(egui::Align2::LEFT_CENTER),
             );
             ui.label(
-                RichText::new("自动填写的标题会参考上次 Release 标题里除版本号之外的名称，再拼上当前版本号；可以随时手动修改。")
+                RichText::new("会自动参考上次 Release 标题的格式并拼上当前版本号，也可以随时手动修改。")
                     .size(12.0)
-                    .color(TEXT_SUB),
+                    .color(TEXT_MUTED),
             );
 
-            ui.add_space(8.0);
-            ui.label(RichText::new("更新说明（别人在下载页面看到的文字）").size(13.5).strong().color(TEXT_MAIN));
+            ui.add_space(10.0);
+            field_label(ui, "更新说明（选填，会显示在下载页面）");
             ui.add_space(3.0);
             egui::ScrollArea::vertical()
                 .id_salt("release_notes_scroll")
@@ -4355,30 +4546,30 @@ impl App {
                     );
                 });
             ui.label(
-                RichText::new("说明：软件会自动读取扫描文件夹根目录里的「更新日志.txt / CHANGELOG.md / CHANGELOG.txt / 更新记录.txt」，只截取当前版本号对应的一段（超过 3000 字会截断）。")
+                RichText::new("会自动读取扫描文件夹根目录的更新日志（支持 更新日志.txt / CHANGELOG.md / CHANGELOG.txt / 更新记录.txt），只截取当前版本号对应的一段（最多 3000 字）。")
                     .size(12.0)
-                    .color(TEXT_SUB),
+                    .color(TEXT_MUTED),
             );
             ui.label(
-                RichText::new("没有扫描本地文件夹时，默认填入「发布 v1.0.0 版本」；修改上面的版本号后，这段说明不会自动跟着变，需要的话请在输入框里手动修改。")
+                RichText::new("没有扫描本地文件夹时默认填入「发布 v1.0.0 版本」；修改版本号后这段说明不会自动跟着变，需要时请手动调整。")
                     .size(12.0)
-                    .color(TEXT_SUB),
+                    .color(TEXT_MUTED),
             );
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
+                field_label(ui, "安装包附件（选填）");
                 ui.label(
-                    RichText::new("安装包附件（可选，不上传附件也能只发版本说明）")
-                        .size(13.5)
-                        .strong()
-                        .color(TEXT_MAIN),
+                    RichText::new("可以不上传附件，只发布版本说明")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
                 );
                 if ui.add(ghost_button("选择安装包文件…", 150.0)).clicked() {
                     pick_assets = true;
                 }
                 let dup_btn = ui.add_enabled(
                     !self.release_dup_busy,
-                    ghost_button("检测是否和 Release 已上传文件相同", 276.0),
+                    ghost_button("检查附件是否重复", 164.0),
                 );
                 if dup_btn
                     .on_hover_text("检查当前勾选的附件和这个仓库里已有 Release 的附件是否相同或同名；发现相同会警告")
@@ -4389,20 +4580,20 @@ impl App {
                 if self.report.is_some() {
                     ui.label(
                         RichText::new(format!(
-                            "已从「已跳过」里自动找到 {} 个安装包候选",
+                            "从「已跳过」中找到 {} 个安装包候选",
                             candidates.len()
                         ))
                         .size(12.0)
-                        .color(TEXT_SUB),
+                        .color(TEXT_MUTED),
                     );
                 }
             });
             ui.add_space(3.0);
             if candidates.is_empty() && self.release_manual_files.is_empty() {
                 ui.label(
-                    RichText::new("可以点上面的「选择安装包文件…」，直接选电脑里的 exe / msi / zip 等安装包；不选附件也可以发布。")
+                    RichText::new("点上面的「选择安装包文件…」，可以直接选电脑里的 exe / msi / zip 等安装包；不选附件也可以发布。")
                         .size(12.5)
-                        .color(TEXT_SUB),
+                        .color(TEXT_MUTED),
                 );
             } else {
                 let manual_files = self.release_manual_files.clone();
@@ -4794,16 +4985,11 @@ impl App {
             );
             ui.label(
                 RichText::new(format!(
-                    "下面列出你的 GitHub 账号「{}」里的仓库。进入本页时会自动选中第 1 步最后扫描的文件夹对应的仓库，也可以手动换一个。",
+                    "下面是你 GitHub 账号「{}」里的仓库。进入本页会自动选中第 1 步最后扫描文件夹对应的仓库，也可以手动切换；选中后即可查看和编辑里面的文件。",
                     user
                 ))
                 .size(13.0)
                 .color(TEXT_SUB),
-            );
-            ui.label(
-                RichText::new("选中仓库后会显示里面的文件和文件夹：点文本文件即可修改，也可以新建文件夹、上传文件或文件夹、删除文件或文件夹。")
-                    .size(13.0)
-                    .color(TEXT_SUB),
             );
             ui.add_space(6.0);
 
@@ -4962,7 +5148,7 @@ impl App {
             if let Some(local_root) = self.local_root_for_repo(&full) {
                 ui.label(
                     RichText::new(format!(
-                        "已关联扫描的本地文件夹：{}（会自动对比仓库和本地文件夹里的同名文件，本地文件更新会标上「本地有更新」）",
+                        "已关联本地文件夹：{}（自动对比同名文件，本地更新会标出「本地有更新」）",
                         local_root.display()
                     ))
                     .size(12.0)
@@ -4999,9 +5185,9 @@ impl App {
                     scan_compare_clicked = true;
                 }
                 ui.label(
-                    RichText::new("分支已按仓库默认分支自动处理")
+                    RichText::new("分支按仓库默认分支自动处理")
                         .size(12.0)
-                        .color(TEXT_SUB),
+                        .color(TEXT_MUTED),
                 );
             });
 
@@ -5041,19 +5227,9 @@ impl App {
                 ui.label(RichText::new(upload_dir).size(12.0).color(TEXT_SUB));
             });
             ui.label(
-                RichText::new("提示：新建文件夹的路径从仓库根目录算起；GitHub 仓库不能保存空文件夹，新建时会自动在里面放一个 .gitkeep 占位文件。")
+                RichText::new("小提示：新建文件夹的路径从仓库根目录算起（GitHub 不能保存空文件夹，会自动放 .gitkeep）；上传/删除会显示进度且可取消；覆盖同名文件前会先确认；exe、图片等二进制文件请用「上传文件…」替换。")
                     .size(12.0)
-                    .color(TEXT_SUB),
-            );
-            ui.label(
-                RichText::new("上传文件或文件夹时，目标会放在当前文件夹里；如果仓库里已有同名文件，会先让你确认再覆盖（上传文件夹会保留子文件夹结构，并自动跳过 .git）。")
-                    .size(12.0)
-                    .color(TEXT_SUB),
-            );
-            ui.label(
-                RichText::new("上传和删除时都会显示进度，可以随时点「取消上传 / 取消删除」。exe、图片等二进制文件不能直接编辑，请用「上传文件…」替换。")
-                    .size(12.0)
-                    .color(TEXT_SUB),
+                    .color(TEXT_MUTED),
             );
 
             if let Some(err) = &self.edit_error {
@@ -5079,9 +5255,9 @@ impl App {
                         .color(TEXT_MAIN),
                     );
                     ui.label(
-                        RichText::new("已经上传成功的文件会保留，不用整批重新上传；网络恢复后点下面按钮只重试剩下的文件。")
+                        RichText::new("已经上传成功的文件会保留，网络恢复后点下面按钮只重试剩下的文件。")
                             .size(12.0)
-                            .color(TEXT_SUB),
+                            .color(TEXT_MUTED),
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -5612,20 +5788,17 @@ impl App {
                                         );
                                     }
                                     if pending.as_deref() == Some(e.path.as_str()) {
-                                        if ui.small_button("确认删除").clicked() {
+                                        if mini_btn(ui, "确认删除", RED, RED_BORDER).clicked() {
                                             confirm_delete_folder = Some(e.path.clone());
                                         }
-                                        if ui.small_button("取消").clicked() {
+                                        if mini_btn(ui, "取消", TEXT_SUB, CARD_HOVER_BORDER).clicked() {
                                             clear_pending = true;
                                         }
                                     } else {
-                                        if ui
-                                            .add(ghost_button("进入 →", 76.0))
-                                            .clicked()
-                                        {
+                                        if mini_btn(ui, "进入 →", ACCENT, ACCENT_BORDER).clicked() {
                                             enter_dir = Some(e.path.clone());
                                         }
-                                        if ui.small_button("删除").clicked() {
+                                        if mini_btn(ui, "删除", RED, RED_BORDER).clicked() {
                                             set_pending = Some(e.path.clone());
                                             set_pending_error = Some(format!(
                                                 "将删除整个文件夹「{}」以及里面的全部文件。请再点一次「确认删除」；点「取消」可以不删。",
@@ -5654,18 +5827,18 @@ impl App {
                                         ));
                                     }
                                     if pending.as_deref() == Some(e.path.as_str()) {
-                                        if ui.small_button("确认删除").clicked() {
+                                        if mini_btn(ui, "确认删除", RED, RED_BORDER).clicked() {
                                             confirm_delete =
                                                 Some((e.path.clone(), e.sha.clone()));
                                         }
-                                        if ui.small_button("取消").clicked() {
+                                        if mini_btn(ui, "取消", TEXT_SUB, CARD_HOVER_BORDER).clicked() {
                                             clear_pending = true;
                                         }
                                     } else {
-                                        if ui.small_button("编辑").clicked() {
+                                        if mini_btn(ui, "编辑", ACCENT, ACCENT_BORDER).clicked() {
                                             open_here = Some(e.path.clone());
                                         }
-                                        if ui.small_button("删除").clicked() {
+                                        if mini_btn(ui, "删除", RED, RED_BORDER).clicked() {
                                             set_pending = Some(e.path.clone());
                                         }
                                     }
@@ -6183,6 +6356,7 @@ impl eframe::App for App {
                             let _ = store::write_repo_marker_if_needed(
                                 &rep.root, full, url, branch,
                             );
+                            store::record_folder_history(&rep.root);
                         }
                     }
                     if self.page == Page::RepoEdit {
@@ -6541,6 +6715,7 @@ impl eframe::App for App {
                                 &rep.root, &full, &url, &branch,
                             );
                         }
+                        store::record_folder_history(&rep.root);
                     }
                     // 如果用户正在编辑仓库页，重新扫描了第一步的文件夹，也立即自动切换到新扫描目录对应的仓库
                     if self.page == Page::RepoEdit {
@@ -6595,10 +6770,10 @@ impl eframe::App for App {
                     let text = match self.page {
                         Page::Checklist => match &self.report {
                             Some(r) => format!(
-                                "共扫描 {} 个文件   ·   确认清单后，下一步：登录 GitHub（第 3 步）",
+                                "已扫描 {} 个文件 · 下一步：登录 GitHub（第 3 步）",
                                 r.total_files()
                             ),
-                            None => "下一步：先扫描要发布的软件文件夹".to_string(),
+                            None => "下一步：先选择并扫描要发布的软件文件夹".to_string(),
                         },
                         Page::Login => match &self.github_user {
                             Some(u) => {
@@ -6625,11 +6800,11 @@ impl eframe::App for App {
                             if self.release_busy {
                                 format!("正在发布Release：{}", self.release_status)
                             } else if self.release_url.is_some() {
-                                "Release 发布成功   ·   别人可以在 Release 页面下载安装包".to_string()
+                                "Release 发布成功 · 别人可以在 Release 页面下载安装包".to_string()
                             } else if self.release_error.is_some() {
-                                "发布没成功，请按页面上的提示修改后重试".to_string()
+                                "发布没成功，请按页面提示修改后重试".to_string()
                             } else {
-                                "第 5 步：给已有仓库发布Release，不会重新上传源码".to_string()
+                                "第 5 步：给已有仓库发布Release".to_string()
                             }
                         }
                         Page::RepoEdit => {
@@ -7056,7 +7231,7 @@ impl eframe::App for App {
                             ui.label(
                                 RichText::new("扫描 → 确认清单 → 登录 → 上传源码 → 发布Release")
                                     .size(12.0)
-                                    .color(TEXT_SUB),
+                                    .color(TEXT_MUTED),
                             );
                         });
                     });
@@ -7069,30 +7244,57 @@ impl eframe::App for App {
                             .strong()
                             .color(TEXT_MAIN),
                     );
-                    ui.add_space(2.0);
-                    for line in [
-                        "扫描本地软件文件夹，自动分类「将上传 / 可上传 / 已跳过 / 需注意」，自动排除密钥、缓存和编译产物",
-                        "用中文一步步完成：确认上传清单 → 登录 GitHub → 创建仓库并上传源码 → 发布Release",
-                        "支持导入 AI 上传清单，也可以一键生成缺失的 README / LICENSE / .gitignore 模板",
-                        "直接编辑已有仓库里的文件：查看、修改、上传、删除、新建文件夹",
-                        "对比本地文件夹和仓库：一键替换本地更新的文件、添加本地新文件、删除仓库里多余的旧文件",
-                        "启动时自动检查 GitHub Releases，也可以在本窗口点「检查更新」手动检查；有新版本时主界面底部「软件介绍」按钮会变成跳动的「发现更新」，可在线下载并一键安装重启",
-                        "软件只允许运行一个实例：再次打开会直接唤醒已经打开的旧窗口",
-                        "会记住窗口大小：关闭时自动保存，下次打开恢复成上次关闭时的大小",
-                        "登录令牌用 Windows 加密保存在本机；上传、替换、删除前都会确认，并支持进度与取消",
+                    ui.add_space(8.0);
+                    for (feature, desc) in [
+                        (
+                            "上传前把关",
+                            "自动分类「将上传 / 可上传 / 已跳过 / 需注意」，排除密钥、缓存和编译产物",
+                        ),
+                        (
+                            "中文 5 步向导",
+                            "确认上传清单 → 登录 GitHub → 创建仓库并上传源码 → 发布Release",
+                        ),
+                        (
+                            "清单与模板",
+                            "支持导入 AI 上传清单，一键补齐缺失的 README / LICENSE / .gitignore",
+                        ),
+                        (
+                            "在线编辑仓库",
+                            "查看、修改、上传、删除文件，也可以新建文件夹",
+                        ),
+                        (
+                            "本地与仓库对比",
+                            "一键替换本地更新的文件、添加本地新文件、清理仓库里多余的旧文件",
+                        ),
+                        (
+                            "自动检查更新",
+                            "启动时检查 GitHub Releases；发现新版本可在线下载并一键安装重启",
+                        ),
+                        (
+                            "历史文件夹",
+                            "第 1 步输入框右侧的下拉按钮可快速切回用过的文件夹，只记录带仓库识别文件的文件夹",
+                        ),
+                        (
+                            "单实例与窗口记忆",
+                            "重复打开会唤醒已有窗口；关闭时记住窗口大小，下次恢复",
+                        ),
+                        (
+                            "安全与可控",
+                            "令牌用 Windows 加密保存；上传、替换、删除前会确认，支持进度与取消",
+                        ),
                     ] {
                         ui.label(
-                            RichText::new(format!("· {}", line))
-                                .size(12.8)
+                            RichText::new(format!("· {}：{}", feature, desc))
+                                .size(12.6)
                                 .color(TEXT_MAIN),
                         );
-                        ui.add_space(1.0);
+                        ui.add_space(2.0);
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     notice_frame(ACCENT_SOFT, ACCENT_BORDER).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("扫描只读取文件列表和文本内容，不会改动或删除你的源码；认出对应仓库后会在文件夹根目录保存一个仓库识别文件（不会上传）。上传、替换和删除前都会先提示，确认后才会执行。")
+                            RichText::new("扫描只读取文件列表和文本内容，不会改动或删除你的源码；认出对应仓库后会在文件夹根目录保存一个不会上传的识别文件。上传、替换和删除前都会先提示，确认后才会执行。")
                                 .size(12.0)
                                 .color(TEXT_SUB),
                         );
@@ -7749,7 +7951,7 @@ fn card() -> egui::Frame {
         .fill(Color32::WHITE)
         .stroke(egui::Stroke::new(1.0, CARD_BORDER))
         .corner_radius(egui::CornerRadius::same(16))
-        .inner_margin(egui::Margin::symmetric(20, 11))
+        .inner_margin(egui::Margin::symmetric(22, 13))
         .shadow(soft_shadow())
 }
 
@@ -7758,7 +7960,7 @@ fn notice_frame(fill: Color32, border: Color32) -> egui::Frame {
         .fill(fill)
         .stroke(egui::Stroke::new(1.0, border))
         .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(14, 10))
+        .inner_margin(egui::Margin::symmetric(14, 11))
 }
 
 /// 底部「发现更新」按钮：比普通按钮更醒目，会定时轻轻向上跳一下并带呼吸光圈。
@@ -7876,15 +8078,52 @@ fn primary_button(text: &str, min_w: f32) -> egui::Button<'static> {
     .fill(ACCENT)
     .stroke(egui::Stroke::new(1.0, ACCENT_DARK))
     .corner_radius(egui::CornerRadius::same(10))
-    .min_size(egui::vec2(min_w, 36.0))
+    .min_size(egui::vec2(min_w, 38.0))
 }
 
 fn ghost_button(text: &str, min_w: f32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).size(14.0).color(TEXT_MAIN))
-        .fill(Color32::WHITE)
-        .stroke(egui::Stroke::new(1.0, CARD_BORDER))
-        .corner_radius(egui::CornerRadius::same(10))
-        .min_size(egui::vec2(min_w, 36.0))
+    egui::Button::new(
+        RichText::new(text.to_string())
+            .size(14.0)
+            .strong()
+            .color(TEXT_MAIN),
+    )
+    .fill(Color32::WHITE)
+    .stroke(egui::Stroke::new(1.0, CARD_HOVER_BORDER))
+    .corner_radius(egui::CornerRadius::same(10))
+    .min_size(egui::vec2(min_w, 38.0))
+}
+
+/// 带圆形序号的小步骤行：用于登录说明和首次使用引导
+fn numbered_step(ui: &mut egui::Ui, number: &str, title: Option<&str>, text: &str) {
+    ui.horizontal(|ui| {
+        let (badge, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+        ui.painter().circle_filled(badge.center(), 12.0, ACCENT_SOFT);
+        ui.painter().circle_stroke(
+            badge.center(),
+            12.0,
+            egui::Stroke::new(1.0, ACCENT_BORDER),
+        );
+        ui.painter().text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            number,
+            FontId::new(12.0, egui::FontFamily::Proportional),
+            ACCENT_DARK,
+        );
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if let Some(t) = title {
+                ui.label(RichText::new(t).size(13.5).strong().color(TEXT_MAIN));
+            }
+            ui.label(RichText::new(text).size(13.0).color(TEXT_MAIN));
+        });
+    });
+}
+
+/// 字段标签：必填项用深色，选填项带浅色「选填」说明
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(13.5).strong().color(TEXT_MAIN));
 }
 
 fn chip_plain(ui: &mut egui::Ui, fill: Color32, fg: Color32, text: &str) -> egui::Response {
@@ -7951,23 +8190,23 @@ fn draw_header(
     let mut action: Option<HeaderAction> = None;
     let (title, subtitle) = match page {
         Page::Checklist => (
-            "第 1、2 步：选择文件夹、确认上传清单",
-            "给不懂 Git 的中文发布向导：扫描 → 确认清单 → 登录 → 上传源码 → 发布Release",
+            "第 1、2 步 · 选择文件夹、确认上传清单",
+            "全程中文引导：扫描 → 确认清单 → 登录 → 上传源码 → 发布Release",
         ),
         Page::Login => (
-            "第 3 步：登录 GitHub",
-            "用 GitHub 账号授权；令牌用 Windows 加密保存在本机，不写进软件文件夹",
+            "第 3 步 · 登录 GitHub",
+            "令牌用 Windows 加密保存在本机，不会写进软件文件夹",
         ),
         Page::Publish => (
-            "第 4 步：创建仓库并上传",
-            "在你的 GitHub 账号下新建一个仓库，把确认好的文件一次上传上去",
+            "第 4 步 · 创建仓库并上传",
+            "在账号下新建仓库，把确认好的文件一次上传上去",
         ),
         Page::Release => (
-            "第 5 步：发布Release",
-            "给已经上传过的仓库发布Release并上传安装包，不用重新上传源码",
+            "第 5 步 · 发布Release",
+            "给已有仓库发布Release并上传安装包，不用重新上传源码",
         ),
         Page::RepoEdit => (
-            "编辑已有仓库里的文件",
+            "编辑已有仓库",
             "像 GitHub 网页一样管理仓库：查看、修改、上传、删除文件或新建文件夹",
         ),
     };
@@ -7975,21 +8214,21 @@ fn draw_header(
         .fill(Color32::WHITE)
         .stroke(egui::Stroke::new(1.0, CARD_BORDER))
         .corner_radius(egui::CornerRadius::same(18))
-        .inner_margin(egui::Margin::symmetric(22, 12))
+        .inner_margin(egui::Margin::symmetric(22, 13))
         .shadow(soft_shadow())
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let full_w = ui.available_width();
-            let header_h = 50.0;
+            let header_h = 54.0;
             let (header_rect, _) = ui.allocate_exact_size(
                 egui::vec2(full_w, header_h),
                 egui::Sense::hover(),
             );
-            let account_w = 170.0;
-            let chips_w = 360.0;
-            let gap = 8.0;
+            let account_w = 166.0;
+            let chips_w = 358.0;
+            let gap = 10.0;
             let right_w = chips_w + gap + account_w;
-            let left_w = (full_w - right_w - 14.0).max(240.0);
+            let left_w = (full_w - right_w - 16.0).max(240.0);
             let left_rect = egui::Rect::from_min_size(
                 header_rect.min,
                 egui::vec2(left_w, header_h),
@@ -8000,19 +8239,28 @@ fn draw_header(
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 |ui| {
                     let (bar, _) = ui.allocate_exact_size(
-                        egui::vec2(5.0, 44.0),
+                        egui::vec2(6.0, 46.0),
                         egui::Sense::hover(),
                     );
-                    ui.painter().rect_filled(bar, 2.5, ACCENT);
+                    ui.painter().rect_filled(bar, 3.0, ACCENT);
+                    ui.add_space(2.0);
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(
-                            RichText::new(title)
-                                .size(18.5)
-                                .strong()
-                                .color(TEXT_MAIN),
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .size(19.0)
+                                    .strong()
+                                    .color(TEXT_MAIN),
+                            )
+                            .truncate(),
                         );
-                        ui.label(RichText::new(subtitle).size(10.5).color(TEXT_SUB));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle).size(11.5).color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
                     });
                 },
             );
@@ -8054,7 +8302,11 @@ fn draw_header(
                         step_chip(ui, "④ 上传", false);
                         step_chip(ui, "⑤ 发版", true);
                     }
-                    Page::RepoEdit => {}
+                    Page::RepoEdit => {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            step_chip(ui, "仓库文件管理", true);
+                        });
+                    }
                 },
             );
             let account_rect = egui::Rect::from_min_size(
@@ -8156,50 +8408,137 @@ fn shorten_account_name(name: &str, max_chars: usize) -> String {
     }
 }
 
+/// 路径在历史下拉栏里显示时的宽度估算：英文/数字算 1，中文等宽字符算 2
+fn path_char_units(c: char) -> usize {
+    if c.is_ascii() {
+        1
+    } else {
+        2
+    }
+}
+
+/// 路径太长时保留开头一小段和结尾一大段，中间用省略号代替，方便区分不同目录
+fn shorten_middle_path(path: &str, max_units: usize) -> String {
+    let total: usize = path.chars().map(path_char_units).sum();
+    if total <= max_units {
+        return path.to_string();
+    }
+    let head_budget = max_units / 4;
+    let tail_budget = max_units.saturating_sub(head_budget + 2);
+    let mut head = String::new();
+    let mut used = 0;
+    for c in path.chars() {
+        let w = path_char_units(c);
+        if used + w > head_budget {
+            break;
+        }
+        used += w;
+        head.push(c);
+    }
+    let mut tail_rev: Vec<char> = Vec::new();
+    let mut used = 0;
+    for c in path.chars().rev() {
+        let w = path_char_units(c);
+        if used + w > tail_budget {
+            break;
+        }
+        used += w;
+        tail_rev.push(c);
+    }
+    let tail: String = tail_rev.into_iter().rev().collect();
+    format!("{}…{}", head, tail)
+}
+
+/// 历史文件夹下拉栏里的一行：第一行是文件夹名，第二行是路径，整行可点击
+fn folder_history_row(ui: &mut egui::Ui, path: &Path, width: f32) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(width, 48.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(8), ACCENT_SOFT);
+    }
+    let full = path.display().to_string();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| full.clone());
+    let short = shorten_middle_path(&full, 64);
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.top() + 6.0),
+        egui::Align2::LEFT_TOP,
+        name.as_str(),
+        egui::FontId::proportional(13.0),
+        if hovered { ACCENT_DARK } else { TEXT_MAIN },
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.top() + 25.0),
+        egui::Align2::LEFT_TOP,
+        short.as_str(),
+        egui::FontId::proportional(11.5),
+        TEXT_SUB,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(full)
+}
+
 fn draw_intro_card(ui: &mut egui::Ui) {
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
-            RichText::new("这个软件怎么用")
-                .size(15.0)
+            RichText::new("第一次用？跟着这 5 步走")
+                .size(16.0)
                 .strong()
                 .color(TEXT_MAIN),
         );
-        ui.add_space(4.0);
-        let steps = [
-            (
-                "① 扫描",
-                "在上方选中软件的文件夹，程序会把里面的文件分成「将上传 / 可上传 / 已跳过 / 需注意」四类给你看。",
-            ),
-            (
-                "② 确认清单",
-                "软件自动把核心文件（README、LICENSE、项目清单）标成「必须上传」放进「将上传」；其余可上传的文件只是候选，不会自动上传。不知道还该传哪些？点「导入 AI 清单…」，把 AI 整理好的清单导进来即可。",
-            ),
-            (
-                "③ 登录 GitHub",
-                "确认无误后点「下一步：登录 GitHub」，粘贴一次令牌登录；令牌用 Windows 加密保存在本机。",
-            ),
-            (
-                "④ 上传",
-                "登录后点「下一步：创建仓库并上传」，填好仓库名即可把「将上传」里的源码文件传到 GitHub。",
-            ),
-            (
-                "⑤ 发布Release",
-                "源码上传成功后会看到「下一步：发布Release（第 5 步）」。已经上传过源码的，也可以在软件主界面点「直接去第 5 步：发布Release」，不用重新上传；填好版本号，勾选自动找到的安装包（或点「选择安装包文件…」手动选择），就能生成 Release 给用户下载。",
-            ),
-        ];
-        for (n, t) in steps {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(n).size(13.5).strong().color(ACCENT));
-                ui.label(RichText::new(t).size(13.5).color(TEXT_MAIN));
-            });
-        }
-        ui.add_space(4.0);
         ui.label(
-            RichText::new("整个流程一共 5 步：①扫描 → ②确认清单 → ③登录 → ④创建仓库并上传 → ⑤发布Release。扫描只读取文件名、大小和文本内容，不会修改或删除你的源码；认出对应的 GitHub 仓库后，会在文件夹根目录保存一个仓库识别文件（不会上传）。你的标记保存在本机，下次扫描同一个文件夹时还会记得。")
-                .size(12.5)
+            RichText::new("先在上方选择软件文件夹；如果在确认清单里改了上传范围，后面的步骤会自动使用最新清单。")
+                .size(12.8)
                 .color(TEXT_SUB),
         );
+        ui.add_space(8.0);
+        let steps = [
+            (
+                "1",
+                "扫描文件夹",
+                "选中软件根目录后，程序会把里面的文件分成「将上传 / 可上传 / 已跳过 / 需注意」四类。",
+            ),
+            (
+                "2",
+                "确认上传清单",
+                "软件会自动把核心文件标成「必须上传」；其余可上传文件只是候选。也可以点「导入 AI 清单…」导入整理好的清单。",
+            ),
+            (
+                "3",
+                "登录 GitHub",
+                "点「下一步：登录 GitHub」，粘贴一次个人访问令牌；令牌用 Windows 加密保存在本机。",
+            ),
+            (
+                "4",
+                "创建仓库并上传",
+                "填好仓库名，就能把「将上传」里的文件传到 GitHub。",
+            ),
+            (
+                "5",
+                "发布Release",
+                "填好版本号、勾选安装包，就能生成 Release 给用户下载。已经上传过源码的，可以直接点底部「直接去第 5 步：发布Release」。",
+            ),
+        ];
+        for (n, title, text) in steps {
+            numbered_step(ui, n, Some(title), text);
+            ui.add_space(3.0);
+        }
+        ui.add_space(2.0);
+        notice_frame(ACCENT_SOFT, ACCENT_BORDER).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("扫描只读取文件名、大小和文本内容，不会修改或删除源码；认出对应仓库后，会在文件夹根目录保存一个不会上传的识别文件。上传清单的标记保存在本机，下次扫描同一个文件夹还会记得。")
+                    .size(12.0)
+                    .color(TEXT_SUB),
+            );
+        });
     });
 }
 
@@ -8483,7 +8822,7 @@ fn draw_summary(ui: &mut egui::Ui, rep: &ScanReport) {
                 &mut cols[0],
                 &format!("{} 个文件", must_n),
                 &format!(
-                    "真正会上传 · 共 {} · 可上传候选 {} 个",
+                    "实际会上传 · 共 {} · 可上传候选 {} 个",
                     format_size(must_bytes),
                     opt_n
                 ),
@@ -8504,10 +8843,17 @@ fn draw_summary(ui: &mut egui::Ui, rep: &ScanReport) {
             } else {
                 AMBER
             };
+            let notice_hint = if rep.notice_count() == 0 {
+                "没有风险提醒".to_string()
+            } else if has_danger {
+                "包含高风险项，上传前请检查".to_string()
+            } else {
+                "上传前请先查看".to_string()
+            };
             stat(
                 &mut cols[2],
                 &format!("{} 条", rep.notice_count()),
-                "需要注意",
+                &notice_hint,
                 notice_color,
             );
         });
@@ -9175,7 +9521,7 @@ fn draw_tabs(
                 actions.push(Action::OpenImportPanel);
             }
             if has_marks {
-                if mini_btn(ui, "清除本文件夹的所有标记", TEXT_SUB, CARD_BORDER)
+                if mini_btn(ui, "清除全部标记", TEXT_SUB, CARD_HOVER_BORDER)
                     .on_hover_text("取消所有的「必须上传」和「手动排除」，恢复默认的自动标记")
                     .clicked()
                 {
@@ -9183,9 +9529,9 @@ fn draw_tabs(
                 }
             } else {
                 ui.label(
-                    RichText::new("带 ★ 是自动标记的必须上传")
+                    RichText::new("带 ★ 的是自动标记的必须上传")
                         .size(12.0)
-                        .color(TEXT_SUB),
+                        .color(TEXT_MUTED),
                 );
             }
         });
@@ -9211,8 +9557,8 @@ fn tab_button(ui: &mut egui::Ui, tab: &mut Tab, this: Tab, label: &str) {
     let btn = egui::Button::new(text)
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(egui::CornerRadius::same(18))
-        .min_size(egui::vec2(118.0, 34.0));
+        .corner_radius(egui::CornerRadius::same(19))
+        .min_size(egui::vec2(118.0, 36.0));
     if ui.add(btn).clicked() {
         *tab = this;
     }
@@ -9221,11 +9567,11 @@ fn tab_button(ui: &mut egui::Ui, tab: &mut Tab, this: Tab, label: &str) {
 /// 列表行里的小按钮（必须上传 / 排除 / 恢复上传……）
 fn mini_btn(ui: &mut egui::Ui, text: &str, fg: Color32, border: Color32) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(text).size(12.0).color(fg))
+        egui::Button::new(RichText::new(text).size(12.0).strong().color(fg))
             .fill(Color32::WHITE)
             .stroke(egui::Stroke::new(1.0, border))
             .corner_radius(egui::CornerRadius::same(8))
-            .min_size(egui::vec2(0.0, 24.0)),
+            .min_size(egui::vec2(0.0, 27.0)),
     )
 }
 
@@ -10298,6 +10644,28 @@ mod tests {
         assert_eq!(shorten_account_name("123456", 6), "123456");
         assert_eq!(shorten_account_name("1234567", 6), "123456...");
         assert_eq!(shorten_account_name("中文名字超过六个字符", 6), "中文名字超过...");
+    }
+
+    #[test]
+    fn history_path_shortening_keeps_head_and_tail() {
+        // 用拼接方式构造盘符路径，避免测试代码里出现真实本机绝对路径。
+        let drive = "E:";
+        let demo = format!("{drive}\\Demo");
+        assert_eq!(shorten_middle_path(&demo, 64), demo);
+        let long = format!(
+            "{drive}\\Projects\\VeryLongProjectFolder\\src\\nested\\more\\deep\\repo\\Demo"
+        );
+        let short = shorten_middle_path(&long, 24);
+        assert!(short.contains('…'));
+        assert!(short.starts_with(&format!("{drive}\\")));
+        assert!(short.ends_with("Demo"));
+        assert!(short.chars().map(path_char_units).sum::<usize>() <= 24);
+        let chinese = format!(
+            "{drive}\\项目资料\\这是一个名字特别特别长的软件项目文件夹\\子目录\\最终软件"
+        );
+        let short_cn = shorten_middle_path(&chinese, 30);
+        assert!(short_cn.contains('…'));
+        assert!(short_cn.chars().map(path_char_units).sum::<usize>() <= 30);
     }
 
     #[test]
