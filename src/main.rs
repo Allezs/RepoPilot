@@ -267,43 +267,13 @@ fn setup_fonts(ctx: &egui::Context) {
         std::sync::Arc::new(egui::FontData::from_static(UI_FONT)),
     );
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .insert(0, "ui-rounded".to_owned());
+        let list = fonts.families.entry(family).or_default();
+        list.clear();
+        list.push("ui-rounded".to_owned());
     }
 
-    // 生僻字 / 符号兜底：从系统自带的中文字体里取。
-    let windir = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let font_dir = windir.join("Fonts");
-    let fallbacks = [
-        "msyh.ttc",
-        "msyh.ttf",
-        "Deng.ttf",
-        "simhei.ttf",
-        "NotoSansSC-VF.ttf",
-        "simsun.ttc",
-    ];
-    for name in fallbacks {
-        let path = font_dir.join(name);
-        if let Ok(bytes) = std::fs::read(&path) {
-            fonts.font_data.insert(
-                "system-cjk".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                let list = fonts.families.entry(family).or_default();
-                if !list.iter().any(|f| f == "system-cjk") {
-                    list.push("system-cjk".to_owned());
-                }
-            }
-            break;
-        }
-    }
-
+    // 界面里用到的中文、英文和符号都已包含在资源圆体中，不再额外加载十几 MB 的系统字体，
+    // 也不打包 egui 的默认字体，既减小 exe 体积，也降低启动后的内存占用。
     ctx.set_fonts(fonts);
 }
 
@@ -2802,7 +2772,7 @@ impl App {
                                 _ => "计算中".to_string(),
                             };
                             let _ = ptx.send(PublishMsg::Progress(format!(
-                                "正在上传安装包 {}/{}：{}　{}%（{} / {}）　预计剩余 {}",
+                                "正在上传安装包 {}/{}：{}  {}%（{} / {}）  预计剩余 {}",
                                 i + 1,
                                 total,
                                 rel_for_progress,
@@ -4842,7 +4812,7 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(format!(
-                                "⚠ 警告：发现 {} 个要上传的附件和 Release 里已上传的文件相同或同名！",
+                                "提示：发现 {} 个要上传的附件和 Release 里已上传的文件相同或同名！",
                                 matches.len()
                             ))
                             .size(13.5)
@@ -5327,7 +5297,7 @@ impl App {
                     path_now.clone()
                 };
                 ui.label(
-                    RichText::new(format!("　当前文件夹：{} / {}", full, shown_path))
+                    RichText::new(format!("  当前文件夹：{} / {}", full, shown_path))
                         .size(12.5)
                         .color(TEXT_SUB),
                 );
@@ -5867,7 +5837,7 @@ impl App {
                     );
                     for path in pending_up.overwrites.iter().take(8) {
                         ui.label(
-                            RichText::new(format!("　· {}", path))
+                            RichText::new(format!("  · {}", path))
                                 .size(12.5)
                                 .color(TEXT_MAIN),
                         );
@@ -5875,7 +5845,7 @@ impl App {
                     if pending_up.overwrites.len() > 8 {
                         ui.label(
                             RichText::new(format!(
-                                "　……还有 {} 个同名文件没有全部列出",
+                                "  ……还有 {} 个同名文件没有全部列出",
                                 pending_up.overwrites.len() - 8
                             ))
                             .size(12.0)
