@@ -988,6 +988,20 @@ fn detect_project(root: &Path, names: &[String]) -> ProjectInfo {
     }
 }
 
+/// 从本地文件夹重新读取当前项目的最新版本号（不沿用扫描时的旧结果）。
+/// 支持根目录或下一层子目录里的 Cargo.toml、package.json、pyproject.toml 等。
+pub fn read_local_project_version(root: &Path) -> Option<(String, String)> {
+    let names: Vec<String> = fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    let info = detect_project(root, &names);
+    let version = info.version?;
+    let source = info.version_source.unwrap_or_else(|| "项目配置文件".into());
+    Some((version, source))
+}
+
 // ---------------------------------------------------------------------------
 // 扫描主流程
 // ---------------------------------------------------------------------------
@@ -1539,6 +1553,29 @@ pub fn generate_gitignore(rep: &ScanReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_local_project_version_fresh() {
+        let dir = std::env::temp_dir().join(format!("repopilot-version-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"1.2.3\"\n",
+        )
+        .unwrap();
+        let (v, source) = read_local_project_version(&dir).unwrap();
+        assert_eq!(v, "1.2.3");
+        assert_eq!(source, "Cargo.toml");
+        // 修改磁盘上的版本后再读，必须拿到最新版本而不是旧值
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"2.0.0\"\n",
+        )
+        .unwrap();
+        let (v2, _) = read_local_project_version(&dir).unwrap();
+        assert_eq!(v2, "2.0.0");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn glob_basics() {

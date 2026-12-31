@@ -73,6 +73,8 @@ pub struct Settings {
     pub proxy: String,
     /// GitHub API 请求超时时间（秒），大文件上传/下载不受这个短超时限制
     pub timeout_secs: u64,
+    /// GitHub OAuth App 的 Client ID（可选；填写后登录页可用 Device Flow 账号授权登录）
+    pub oauth_client_id: String,
 }
 
 impl Default for Settings {
@@ -87,6 +89,7 @@ impl Default for Settings {
             folder_history_max: 12,
             proxy: String::new(),
             timeout_secs: 40,
+            oauth_client_id: String::new(),
         }
     }
 }
@@ -158,6 +161,9 @@ impl Settings {
                         s.timeout_secs = n.clamp(5, 300);
                     }
                 }
+                "oauth_client_id" => {
+                    s.oauth_client_id = v.trim().to_string();
+                }
                 _ => {}
             }
         }
@@ -174,8 +180,9 @@ impl Settings {
             6
         };
         let proxy = self.proxy.trim().replace(['\r', '\n'], "");
+        let oauth_client_id = self.oauth_client_id.trim().replace(['\r', '\n'], "");
         let body = format!(
-            "auto_check_update={}\nauto_scan_last_folder={}\nupload_workers={}\ndefault_repo_private={}\ndefault_branch={}\nconfirm_release={}\nfolder_history_max={}\nproxy={}\ntimeout_secs={}\n",
+            "auto_check_update={}\nauto_scan_last_folder={}\nupload_workers={}\ndefault_repo_private={}\ndefault_branch={}\nconfirm_release={}\nfolder_history_max={}\nproxy={}\ntimeout_secs={}\noauth_client_id={}\n",
             self.auto_check_update as u8,
             self.auto_scan_last_folder as u8,
             workers,
@@ -185,6 +192,7 @@ impl Settings {
             self.folder_history_max.clamp(1, 30),
             proxy,
             self.timeout_secs.clamp(5, 300),
+            oauth_client_id,
         );
         std::fs::write(settings_path(), body).map_err(|e| format!("无法保存设置：{}", e))
     }
@@ -940,6 +948,7 @@ mod tests {
             folder_history_max: 5,
             proxy: "http://127.0.0.1:7890".to_string(),
             timeout_secs: 80,
+            oauth_client_id: "Ov23liTest".to_string(),
         };
         custom.save().unwrap();
         assert_eq!(Settings::load(), custom);

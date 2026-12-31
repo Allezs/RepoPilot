@@ -1,6 +1,6 @@
 [package]
 name = "github-publisher"
-version = "0.38.9"
+version = "0.40.5"
 edition = "2021"
 build = "build.rs"
 description = "GitHub 一键发布：给不懂 Git 的人用的中文发布向导"

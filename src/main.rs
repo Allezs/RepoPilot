@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod diag;
 mod github;
 mod scanner;
 mod store;
@@ -398,6 +399,7 @@ enum RepoManageOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreflightLevel {
     Ok,
+    Info,
     Warn,
     Error,
 }
@@ -426,6 +428,14 @@ impl UploadPreflight {
         });
     }
 
+    /// 仅作说明，不计入“提醒”数量（例如细粒度令牌不返回权限列表属于正常情况）
+    fn info(&mut self, text: impl Into<String>) {
+        self.items.push(PreflightItem {
+            level: PreflightLevel::Info,
+            text: text.into(),
+        });
+    }
+
     fn warn(&mut self, text: impl Into<String>) {
         let text = text.into();
         self.warnings.push(text.clone());
@@ -450,6 +460,12 @@ enum UpdateMsg {
     CheckDone(Result<Option<github::AppUpdateInfo>, String>),
     Progress(u64),
     DownloadDone(Result<PathBuf, String>),
+}
+
+/// GitHub Device Flow 账号授权登录线程发回主界面的消息
+enum DeviceFlowMsg {
+    Code(Result<github::DeviceFlowStart, String>),
+    Done(Result<(String, github::UserInfo), String>),
 }
 
 /// 编辑仓库文件时后台线程发回主界面的消息
@@ -937,6 +953,9 @@ struct App {
     token_expires_at: Option<i64>,
     /// 正在向 GitHub 验证令牌
     login_busy: bool,
+    /// 是否是从顶部账号下拉栏「登录 GitHub…」进入登录页的；
+    /// 这种入口登录成功后只提示已登录，不引导去创建仓库并上传
+    login_from_header: bool,
     /// 登录页的错误提示
     login_error: Option<String>,
     /// 登录页的提示（例如“网址已复制”）
@@ -946,6 +965,13 @@ struct App {
     login_rx: Receiver<(String, Result<github::UserInfo, String>)>,
     /// 启动时若本机有保存的令牌，自动验证一次
     auto_verify_login: bool,
+    /// GitHub Device Flow 账号授权登录（配置了 OAuth Client ID 时可用）
+    device_busy: bool,
+    device_start: Option<github::DeviceFlowStart>,
+    device_error: Option<String>,
+    device_cancel: Option<Arc<AtomicBool>>,
+    device_tx: Sender<DeviceFlowMsg>,
+    device_rx: Receiver<DeviceFlowMsg>,
     /// 导入 AI 清单：展开的输入面板、粘贴的文字和导入结果提示
     import_panel_open: bool,
     import_paste: String,
@@ -981,6 +1007,7 @@ struct App {
     update_speed_bps: f64,
     update_last_sample: Option<(Instant, u64)>,
     update_downloaded_path: Option<PathBuf>,
+    update_verify_note: Option<String>,
     update_error: Option<String>,
     update_cancelled_note: bool,
     update_cancel_flag: Option<Arc<AtomicBool>>,
@@ -1249,6 +1276,7 @@ impl App {
         let (edit_compare_tx, edit_compare_rx) = channel();
         let (edit_diff_tx, edit_diff_rx) = channel();
         let (update_tx, update_rx) = channel();
+        let (device_tx, device_rx) = channel();
         Self {
             path_input,
             folder_history_open: false,
@@ -1270,11 +1298,18 @@ impl App {
             github_scopes: None,
             token_expires_at: None,
             login_busy: false,
+            login_from_header: false,
             login_error: None,
             login_note: None,
             login_tx,
             login_rx,
             auto_verify_login,
+            device_busy: false,
+            device_start: None,
+            device_error: None,
+            device_cancel: None,
+            device_tx,
+            device_rx,
             import_panel_open: false,
             import_paste: String::new(),
             import_notice: None,
@@ -1301,6 +1336,7 @@ impl App {
             update_speed_bps: 0.0,
             update_last_sample: None,
             update_downloaded_path: None,
+            update_verify_note: None,
             update_error: None,
             update_cancelled_note: false,
             update_cancel_flag: None,
@@ -1474,6 +1510,7 @@ impl App {
             HeaderAction::Login => {
                 self.login_error = None;
                 self.login_note = None;
+                self.login_from_header = true;
                 self.page = Page::Login;
             }
             HeaderAction::OpenProfile => {
@@ -2980,6 +3017,18 @@ impl App {
         let tx = self.edit_tx.clone();
         let ctx2 = ctx.clone();
         let folder_for_msg = folder_name.clone();
+        let mode_text = match mode {
+            UploadMode::Replace => "替换",
+            UploadMode::AddNew => "添加新文件",
+            UploadMode::Normal => "普通上传",
+        };
+        diag::log(
+            "上传",
+            &format!(
+                "编辑仓库上传开始：仓库 {}，分支 {}，模式 {}，共 {} 个文件",
+                full, branch, mode_text, total
+            ),
+        );
         std::thread::spawn(move || {
             let mut queue: VecDeque<UploadTask> = tasks.into();
             let mut count = 0usize;
@@ -3432,6 +3481,50 @@ impl App {
         }
         self.auto_title_fetch_wanted = false;
         self.start_fetch_latest_tag(ctx, false);
+    }
+
+    /// 点击「读取本地最新版本」：重新读取已扫描本地文件夹里的项目配置文件，
+    /// 用最新版本号更新版本标签（标题还是自动生成的时候一起同步）。
+    fn apply_local_project_version(&mut self) {
+        let Some(root) = self.report.as_ref().map(|r| r.root.clone()) else {
+            self.latest_note = None;
+            self.latest_error = Some("还没有扫描本地文件夹，请先在第 1 步选择并扫描软件文件夹。".into());
+            return;
+        };
+        let Some((version, source)) = scanner::read_local_project_version(&root) else {
+            self.latest_note = None;
+            self.latest_error = Some(format!(
+                "没有在本地文件夹 {} 里找到版本号（支持 Cargo.toml、package.json、pyproject.toml 等配置文件）。",
+                root.display()
+            ));
+            return;
+        };
+        let ver = version.trim().trim_start_matches(['v', 'V']);
+        if ver.is_empty() {
+            self.latest_note = None;
+            self.latest_error = Some(format!("{} 里的版本号是空的，请先填写版本号。", source));
+            return;
+        }
+        let tag = format!("v{}", ver);
+        let old_tag = self.release_tag.trim().to_string();
+        let title_is_auto = self.release_title.trim().is_empty()
+            || self.release_title == self.release_title_auto_value;
+        self.release_tag = tag.clone();
+        if title_is_auto {
+            let title = if old_tag.is_empty() {
+                self.default_release_title_for_tag(&tag)
+            } else {
+                release_title_from_previous(&self.release_title, &old_tag, &tag)
+                    .unwrap_or_else(|| self.default_release_title_for_tag(&tag))
+            };
+            self.release_title = title.clone();
+            self.release_title_auto_value = title;
+        }
+        self.latest_error = None;
+        self.latest_note = Some(format!(
+            "已读取本地最新版本 {}（来自 {}）。",
+            tag, source
+        ));
     }
 
     /// 没有上次 Release 标题可参考时，用扫描到的软件名 + 当前版本号兜底
@@ -4227,6 +4320,17 @@ impl App {
 
         let tx = self.release_tx.clone();
         let ctx2 = ctx.clone();
+        diag::log(
+            "发布",
+            &format!(
+                "开始发布 Release：仓库 {}，版本 {}，附件 {} 个，草稿={}，预发布={}",
+                full_name,
+                tag,
+                assets.len(),
+                draft,
+                prerelease
+            ),
+        );
         std::thread::spawn(move || {
             let res = (|| -> Result<(String, String, Vec<String>), String> {
                 let _ = tx.send(PublishMsg::Progress("正在创建 Release…".into()));
@@ -4715,7 +4819,7 @@ impl App {
                 }
             }
         } else if self.github_user.is_some() {
-            pf.warn("令牌权限：细粒度令牌不返回权限列表，请确保对目标仓库有 Contents 和 Administration 读写权限");
+            pf.info("令牌权限：当前是细粒度令牌，权限按仓库单独设置（GitHub 不会返回权限列表，属于正常情况）；只要令牌已对目标仓库开启 Contents 和 Administration 读写，就能正常创建并上传");
         }
         if workflow_files > 0 {
             if let Some(sc) = &self.github_scopes {
@@ -4876,7 +4980,7 @@ impl App {
                 }
             }
         } else if self.github_user.is_some() {
-            pf.warn("令牌权限：细粒度令牌不返回权限列表，请确保对目标仓库有 Contents 读写权限");
+            pf.info("令牌权限：当前是细粒度令牌，权限按仓库单独设置（GitHub 不会返回权限列表，属于正常情况）；只要令牌已对目标仓库开启 Contents 读写，就能正常发布 Release");
         }
         const MB: u64 = 1024 * 1024;
         let assets = self.release_selected_assets();
@@ -5243,6 +5347,170 @@ impl App {
         });
     }
 
+    /// GitHub Device Flow 可用的 Client ID：优先用设置里填写的，其次读环境变量。
+    fn device_flow_client_id(&self) -> String {
+        let from_settings = self.settings.oauth_client_id.trim();
+        if !from_settings.is_empty() {
+            return from_settings.to_string();
+        }
+        std::env::var("GHPUB_GITHUB_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// 开始 GitHub Device Flow 账号授权登录：后台申请设备码并轮询授权结果。
+    fn start_device_login(&mut self, ctx: &egui::Context) {
+        if self.device_busy {
+            return;
+        }
+        let client_id = self.device_flow_client_id();
+        if client_id.is_empty() {
+            self.device_error = Some(
+                "没有配置 GitHub OAuth Client ID，暂时不能使用账号授权登录，请用下面的令牌登录。"
+                    .into(),
+            );
+            return;
+        }
+        self.device_busy = true;
+        self.device_start = None;
+        self.device_error = None;
+        self.login_error = None;
+        self.login_note = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.device_cancel = Some(cancel.clone());
+        let tx = self.device_tx.clone();
+        let ctx2 = ctx.clone();
+        diag::log("授权", "开始 GitHub Device Flow 账号授权登录");
+        std::thread::spawn(move || {
+            let start = match github::start_device_flow(&client_id) {
+                Ok(s) => s,
+                Err(e) => {
+                    diag::log("授权", &format!("申请设备码失败：{}", e));
+                    let _ = tx.send(DeviceFlowMsg::Done(Err(e)));
+                    ctx2.request_repaint();
+                    return;
+                }
+            };
+            let _ = tx.send(DeviceFlowMsg::Code(Ok(start.clone())));
+            ctx2.request_repaint();
+            let deadline = Instant::now() + Duration::from_secs(start.expires_in.max(30));
+            let mut interval = start.interval.max(1).min(30);
+            loop {
+                // 分段等待，用户取消时不用等完整轮询间隔
+                let pause_start = Instant::now();
+                while pause_start.elapsed() < Duration::from_secs(interval) {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(DeviceFlowMsg::Done(Err("已取消 GitHub 账号授权登录。".into())));
+                        ctx2.request_repaint();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                match github::poll_device_flow(&client_id, &start.device_code) {
+                    Ok(github::DeviceFlowPoll::Pending) => {
+                        if Instant::now() >= deadline {
+                            let _ = tx.send(DeviceFlowMsg::Done(Err(
+                                "设备验证码已过期，请重新点击账号授权登录。".into(),
+                            )));
+                            ctx2.request_repaint();
+                            return;
+                        }
+                    }
+                    Ok(github::DeviceFlowPoll::SlowDown) => {
+                        interval = (interval + 5).min(30);
+                    }
+                    Ok(github::DeviceFlowPoll::Authorized(token)) => {
+                        match github::get_user(&token) {
+                            Ok(user) => {
+                                let _ = tx.send(DeviceFlowMsg::Done(Ok((token, user))));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(DeviceFlowMsg::Done(Err(e)));
+                            }
+                        }
+                        ctx2.request_repaint();
+                        return;
+                    }
+                    Ok(github::DeviceFlowPoll::Expired) => {
+                        let _ = tx.send(DeviceFlowMsg::Done(Err(
+                            "设备验证码已过期，请重新点击账号授权登录。".into(),
+                        )));
+                        ctx2.request_repaint();
+                        return;
+                    }
+                    Ok(github::DeviceFlowPoll::Denied) => {
+                        let _ = tx.send(DeviceFlowMsg::Done(Err(
+                            "你在 GitHub 授权页面上取消了授权。".into(),
+                        )));
+                        ctx2.request_repaint();
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(DeviceFlowMsg::Done(Err(e)));
+                        ctx2.request_repaint();
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn cancel_device_login(&mut self) {
+        if let Some(c) = &self.device_cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 接收账号授权登录的结果
+    fn poll_device_messages(&mut self, ctx: &egui::Context) {
+        loop {
+            match self.device_rx.try_recv() {
+                Ok(DeviceFlowMsg::Code(Ok(start))) => {
+                    self.device_start = Some(start);
+                    ctx.request_repaint();
+                }
+                Ok(DeviceFlowMsg::Code(Err(e))) => {
+                    self.device_busy = false;
+                    self.device_cancel = None;
+                    self.device_error = Some(e);
+                    ctx.request_repaint();
+                }
+                Ok(DeviceFlowMsg::Done(Ok((token, user)))) => {
+                    self.device_busy = false;
+                    self.device_cancel = None;
+                    self.device_start = None;
+                    self.device_error = None;
+                    if let Err(e) = github::save_auth(&token, &user.login) {
+                        diag::log("授权", &format!("账号授权成功但保存登录信息失败：{}", e));
+                        self.login_error = Some(format!("登录成功，但保存到本机失败：{}", e));
+                    } else {
+                        self.login_error = None;
+                        self.login_note = Some(format!(
+                            "✓ 已通过 GitHub 账号授权登录：{}。登录信息已加密保存在本机。",
+                            user.login
+                        ));
+                        diag::log("授权", &format!("账号授权登录成功：{}", user.login));
+                    }
+                    self.token_input = token;
+                    self.show_token = false;
+                    self.github_user = Some(user.login);
+                    self.github_scopes = user.scopes;
+                    self.token_expires_at = user.token_expires_at;
+                    ctx.request_repaint();
+                }
+                Ok(DeviceFlowMsg::Done(Err(e))) => {
+                    self.device_busy = false;
+                    self.device_cancel = None;
+                    self.device_start = None;
+                    self.device_error = Some(e);
+                    ctx.request_repaint();
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
     fn start_scan(&mut self, path: PathBuf, ctx: &egui::Context) {
         if self.scanning {
             return;
@@ -5500,6 +5768,15 @@ impl App {
             );
             return;
         };
+        if let Err(e) = github::validate_update_source(&info) {
+            diag::log("更新", &format!("更新来源校验失败：{}", e));
+            self.update_error = Some(e);
+            return;
+        }
+        diag::log(
+            "更新",
+            &format!("更新来源校验通过：{}（{}）", github::APP_UPDATE_REPO, info.html_url),
+        );
         let dest = std::env::temp_dir()
             .join("RepoPilotUpdate")
             .join(format!("RepoPilot_v{}.exe", info.new_version));
@@ -5513,6 +5790,7 @@ impl App {
         self.update_cancel_flag = Some(cancel.clone());
         self.update_downloading = true;
         self.update_downloaded_path = None;
+        self.update_verify_note = None;
         self.update_error = None;
         self.update_cancelled_note = false;
         self.update_downloaded_bytes = 0;
@@ -5574,6 +5852,7 @@ impl App {
                             }
                         }
                         Err(e) => {
+                            diag::log("更新", &format!("检查更新失败：{}", e));
                             if manual {
                                 self.update_manual_note =
                                     Some((format!("检查更新失败：{}", e), true));
@@ -5607,6 +5886,11 @@ impl App {
                     self.update_speed_bps = 0.0;
                     self.update_error = None;
                     self.update_cancelled_note = false;
+                    self.update_verify_note = Some(format!(
+                        "发布来源已校验：GitHub 官方仓库 {}；文件大小和 SHA-256 已与 Release 附件摘要核对一致。",
+                        github::APP_UPDATE_REPO
+                    ));
+                    diag::log("更新", "安装包下载完成，发布来源与 SHA-256 校验通过");
                     if let Ok(meta) = std::fs::metadata(&path) {
                         self.update_downloaded_bytes = meta.len();
                         if self.update_total_bytes == 0 {
@@ -5625,6 +5909,7 @@ impl App {
                         self.update_cancelled_note = true;
                         self.update_error = None;
                     } else {
+                        diag::log("更新", &format!("下载或校验更新安装包失败：{}", e));
                         self.update_error = Some(e);
                     }
                     ctx.request_repaint();
@@ -5663,8 +5948,17 @@ impl App {
         let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
         let src = quote(&downloaded);
         let dst = quote(&current);
+        let backup_path = PathBuf::from(format!("{}.bak", current.display()));
+        let bak = quote(&backup_path);
+        diag::log(
+            "更新",
+            &format!(
+                "准备安装更新：旧版本备份到 {}，失败时自动恢复旧版本",
+                backup_path.display()
+            ),
+        );
         let script = format!(
-            "Start-Sleep -Milliseconds 1200; $ok=$false; for($i=0;$i -lt 20 -and -not $ok;$i++){{ try{{ Copy-Item -LiteralPath {src} -Destination {dst} -Force -ErrorAction Stop; $ok=$true }} catch{{ Start-Sleep -Milliseconds 500 }} }}; if($ok){{ Start-Process -FilePath {dst} -WorkingDirectory (Split-Path -Parent {dst}) }}"
+            "Start-Sleep -Milliseconds 1200; $dst={dst}; $src={src}; $bak={bak}; $backed=$false; for($i=0;$i -lt 30;$i++){{ try{{ Copy-Item -LiteralPath $dst -Destination $bak -Force -ErrorAction Stop; if((Test-Path -LiteralPath $bak) -and ((Get-Item -LiteralPath $bak).Length -gt 0)){{ $backed=$true; break }} }} catch{{}}; Start-Sleep -Milliseconds 500 }}; if(-not $backed){{ Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst); exit 1 }}; $updated=$false; for($i=0;$i -lt 30 -and -not $updated;$i++){{ try{{ Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; $updated=$true }} catch{{ Start-Sleep -Milliseconds 500 }} }}; $ok=$false; if($updated){{ $proc=$null; try{{ $proc=Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst) -PassThru -ErrorAction Stop }} catch{{ $proc=$null }}; if($proc -ne $null){{ Start-Sleep -Seconds 3; if(-not $proc.HasExited){{ $ok=$true }} }} }}; if(-not $ok){{ try{{ Copy-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction Stop; Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst) }} catch{{}} }}"
         );
         let mut cmd = std::process::Command::new("powershell.exe");
         cmd.arg("-NoProfile")
@@ -6064,12 +6358,16 @@ impl App {
         }
     }
 
-    /// 第 3 步：登录 GitHub（粘贴个人访问令牌，软件验证后保存在本机）
+    /// 第 3 步：登录 GitHub（默认粘贴最小权限的 Fine-grained 令牌；配置了 OAuth Client ID 时可用 Device Flow 账号授权）
     fn draw_login_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        const TOKEN_URL: &str =
+        const TOKEN_URL: &str = "https://github.com/settings/personal-access-tokens/new";
+        const CLASSIC_TOKEN_URL: &str =
             "https://github.com/settings/tokens/new?scopes=repo&description=RepoPilot";
+        let can_device_flow = !self.device_flow_client_id().is_empty();
         let mut do_verify = false;
         let mut do_logout = false;
+        let mut do_device_login = false;
+        let mut do_device_cancel = false;
         let mut open_url: Option<String> = None;
 
         card().show(ui, |ui| {
@@ -6118,11 +6416,12 @@ impl App {
                     }
                 }
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new("下一步：点底部「下一步：创建仓库并上传」，填写仓库名即可创建仓库并上传文件。")
-                        .size(13.5)
-                        .color(TEXT_MAIN),
-                );
+                let next_text = if self.login_from_header {
+                    "已完成登录。可以从上方步骤继续操作，或点底部「← 返回确认清单」。"
+                } else {
+                    "下一步：点底部「下一步：创建仓库并上传」，填写仓库名即可创建仓库并上传文件。"
+                };
+                ui.label(RichText::new(next_text).size(13.5).color(TEXT_MAIN));
             } else {
                 ui.label(
                     RichText::new("登录 GitHub（只需要做一次）")
@@ -6135,25 +6434,96 @@ impl App {
                         .size(13.0)
                         .color(TEXT_SUB),
                 );
+                // GitHub Device Flow 账号授权登录（配置了 OAuth Client ID 时条件允许）
+                if can_device_flow {
+                    ui.add_space(8.0);
+                    notice_frame(GREEN_SOFT, GREEN_BORDER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("推荐：使用 GitHub 账号授权登录（Device Flow，不用复制令牌）")
+                                .size(13.3)
+                                .strong()
+                                .color(GREEN_STRONG),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("点下面的按钮后，在浏览器里输入一次性验证码并确认授权即可，软件会拿到最小权限的登录凭据。")
+                                .size(12.2)
+                                .color(TEXT_SUB),
+                        );
+                        if let Some(start) = &self.device_start {
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("一次性验证码：").size(13.0).color(TEXT_MAIN));
+                                ui.label(
+                                    RichText::new(&start.user_code)
+                                        .size(18.0)
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                                if ui.add(ghost_button("复制验证码", 96.0)).clicked() {
+                                    ui.ctx().copy_text(start.user_code.clone());
+                                }
+                                if ui.add(ghost_button("打开 GitHub 授权页面", 166.0)).clicked() {
+                                    open_url = Some(start.verification_uri.clone());
+                                }
+                            });
+                            ui.label(
+                                RichText::new(format!(
+                                    "在打开的页面输入上面的验证码，有效期约 {} 分钟；完成后软件会自动登录。",
+                                    (start.expires_in / 60).max(1)
+                                ))
+                                .size(11.8)
+                                .color(TEXT_SUB),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if self.device_busy {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("正在等待你在 GitHub 上完成授权…")
+                                        .size(12.5)
+                                        .color(TEXT_SUB),
+                                );
+                                if ui.add(ghost_button("取消授权登录", 124.0)).clicked() {
+                                    do_device_cancel = true;
+                                }
+                            } else if ui.add(primary_button("使用 GitHub 账号授权登录", 210.0)).clicked() {
+                                do_device_login = true;
+                            }
+                        });
+                    });
+                }
                 ui.add_space(8.0);
                 notice_frame(ACCENT_SOFT, ACCENT_BORDER).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new("第一次登录？按下面 4 步生成令牌")
+                        RichText::new("第一次登录？建议用最小权限的 Fine-grained Token（按下面 5 步）")
                             .size(13.5)
                             .strong()
                             .color(TEXT_MAIN),
                     );
                     ui.add_space(4.0);
-                    numbered_step(ui, "1", None, "点下面的「打开 GitHub 令牌页面」，登录你的 GitHub 账号。");
-                    numbered_step(ui, "2", None, "Expiration（到期时间）选 90 days；也可以选 No expiration。");
-                    numbered_step(ui, "3", None, "在 Select scopes（权限）里勾选 repo，其他不用勾。");
-                    numbered_step(ui, "4", None, "滑到页面底部点「Generate token」，复制生成的令牌，粘贴到下面。");
+                    numbered_step(ui, "1", None, "点下面的「打开 Fine-grained 令牌页面」，登录你的 GitHub 账号。");
+                    numbered_step(ui, "2", None, "Token name 填 RepoPilot；Expiration（到期时间）选 90 days 或更短；Resource owner 选你自己。");
+                    numbered_step(ui, "3", None, "「存储库访问（Repository access）」：只发布已有仓库就选「仅选择存储库（Only select repositories）」并选中对应仓库；需要软件帮你新建仓库时选「所有仓库（All repositories）」。");
+                    numbered_step(ui, "4", None, "「权限（Repository permissions）」：点区域右上角的「+ 添加权限 → 存储库」，找到「内容（Contents）」选 Read and write；「元数据（Metadata）」保持 Read-only（必选）；需要新建/改名/删除仓库再加「管理（Administration）」Read and write；需要上传 .github/workflows 文件再加「工作流（Workflows）」Read and write。其他权限不要添加。");
+                    numbered_step(ui, "5", None, "滑到页面底部点「Generate token」，复制生成的 github_pat_... 令牌，粘贴到下面。");
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("不建议用 Classic Token：勾选 repo 会获得你所有仓库的完整读写权限；Fine-grained Token 可以只授权需要的仓库和最小权限。")
+                            .size(11.8)
+                            .color(AMBER),
+                    );
                 });
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(primary_button("打开 GitHub 令牌页面", 184.0)).clicked() {
+                    if ui.add(primary_button("打开 Fine-grained 令牌页面", 196.0)).clicked() {
                         open_url = Some(TOKEN_URL.to_string());
+                    }
+                    if ui.add(ghost_button("打开 Tokens (classic) 页面", 204.0)).clicked() {
+                        open_url = Some(CLASSIC_TOKEN_URL.to_string());
                     }
                     ui.label(
                         RichText::new("令牌只保存在本机，随时可以点「退出登录」清除。")
@@ -6161,13 +6531,31 @@ impl App {
                             .color(TEXT_MUTED),
                     );
                 });
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new("如果习惯使用 Classic Token：点上面的「打开 Tokens (classic) 页面」，登录 GitHub 后勾选 repo 权限，滑到底部点「Generate token」，把生成的 ghp_... 令牌粘贴到下面即可。")
+                        .size(11.8)
+                        .color(TEXT_SUB),
+                );
+                if !can_device_flow {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("提示：当前未配置 GitHub OAuth App Client ID，所以使用下面的令牌登录方式；配置后可在设置页启用账号授权登录（Device Flow）。")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                }
+                if let Some(err) = &self.device_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("账号授权登录失败：{}", err)).size(12.0).color(RED));
+                }
                 if let Some(note) = &self.login_note {
                     ui.add_space(4.0);
                     ui.label(RichText::new(note).size(12.0).color(ACCENT));
                 }
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("粘贴个人访问令牌")
+                    RichText::new("或者粘贴个人访问令牌")
                         .size(13.5)
                         .strong()
                         .color(TEXT_MAIN),
@@ -6221,11 +6609,26 @@ impl App {
             github::open_in_browser(&u);
             if self.login_error.is_none() {
                 self.login_note = Some(
-                    "已尝试打开浏览器；如果没弹出，请手动访问 github.com/settings/tokens".into(),
+                    "已尝试打开浏览器；如果没弹出，请手动访问上面的 GitHub 页面。".into(),
                 );
             }
         }
+        if do_device_cancel {
+            self.cancel_device_login();
+            self.device_busy = false;
+            self.device_cancel = None;
+            self.device_start = None;
+            self.device_error = Some("已取消 GitHub 账号授权登录。".into());
+        }
+        if do_device_login {
+            self.start_device_login(ctx);
+        }
         if do_logout {
+            self.cancel_device_login();
+            self.device_busy = false;
+            self.device_cancel = None;
+            self.device_start = None;
+            self.device_error = None;
             github::clear_auth();
             self.github_user = None;
             self.github_scopes = None;
@@ -6473,6 +6876,7 @@ impl App {
                     for item in &pf.items {
                         let (prefix, item_color) = match item.level {
                             PreflightLevel::Ok => ("✓ ", GREEN_STRONG),
+                            PreflightLevel::Info => ("说明：", TEXT_SUB),
                             PreflightLevel::Warn => ("提醒：", AMBER),
                             PreflightLevel::Error => ("✗ ", RED),
                         };
@@ -6635,7 +7039,7 @@ impl App {
         let mut do_release = false;
         let mut open_url: Option<String> = None;
         let mut refresh_repos = false;
-        let mut fetch_latest_tag = false;
+        let mut read_local_version = false;
         let mut pick_assets = false;
         let mut cancel_release = false;
         let mut check_dups = false;
@@ -6959,18 +7363,20 @@ impl App {
                         .desired_width(170.0)
                         .align(egui::Align2::LEFT_CENTER),
                 );
+                if ui
+                    .add(ghost_button("读取本地最新版本", 160.0))
+                    .on_hover_text("重新读取本地项目配置文件（Cargo.toml、package.json 等）里的版本号，并填入上面的版本标签")
+                    .clicked()
+                {
+                    read_local_version = true;
+                }
                 if self.latest_busy {
                     ui.spinner();
                     ui.label(
-                        RichText::new("正在读取最新 Release…")
+                        RichText::new("正在参考上次发布标题…")
                             .size(12.0)
                             .color(TEXT_SUB),
                     );
-                } else if ui
-                    .add(ghost_button("按最新 Release 建议", 170.0))
-                    .clicked()
-                {
-                    fetch_latest_tag = true;
                 }
                 ui.label(
                     RichText::new("同一个版本标签不能重复发布；下次更新时换一个更大的版本号即可。")
@@ -6982,7 +7388,7 @@ impl App {
                 ui.label(RichText::new(note).size(12.0).color(GREEN_STRONG));
             }
             if let Some(err) = &self.latest_error {
-                ui.label(RichText::new(format!("读取最新 Release 失败：{}", err)).size(12.0).color(RED));
+                ui.label(RichText::new(format!("读取最新版本失败：{}", err)).size(12.0).color(RED));
             }
 
             // 已有标签选择：可以直接用仓库里已有的标签发布 Release，也可以在上面填新版本号
@@ -7394,6 +7800,7 @@ impl App {
                 for item in &release_preflight.items {
                     let (prefix, item_color) = match item.level {
                         PreflightLevel::Ok => ("✓ ", GREEN_STRONG),
+                        PreflightLevel::Info => ("说明：", TEXT_SUB),
                         PreflightLevel::Warn => ("提醒：", AMBER),
                         PreflightLevel::Error => ("✗ ", RED),
                     };
@@ -7692,8 +8099,8 @@ impl App {
         if refresh_repos {
             self.start_fetch_repos(ctx);
         }
-        if fetch_latest_tag {
-            self.start_fetch_latest_tag(ctx, true);
+        if read_local_version {
+            self.apply_local_project_version();
         }
         if pick_assets {
             if let Some(files) = rfd::FileDialog::new()
@@ -9396,6 +9803,7 @@ impl App {
         let mut cancel_clear = false;
         let mut open_config_dir = false;
         let mut reset_window_size = false;
+        let mut export_diag = false;
 
         egui::Window::new("设置")
             .open(&mut open)
@@ -9631,6 +10039,55 @@ impl App {
                 ui.separator();
                 ui.add_space(3.0);
 
+                // 安全与诊断
+                ui.label(
+                    RichText::new("安全与诊断")
+                        .size(14.5)
+                        .strong()
+                        .color(TEXT_MAIN),
+                );
+                ui.label(
+                    RichText::new("GitHub OAuth App Client ID（可选，用于登录页的 Device Flow 账号授权登录）")
+                        .size(12.8)
+                        .color(TEXT_MAIN),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.oauth_client_id)
+                            .hint_text("例如 Ov23li...（不填则继续使用令牌登录）")
+                            .desired_width(420.0)
+                            .align(egui::Align2::LEFT_CENTER),
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+                ui.label(
+                    RichText::new("填写后需要能访问该 OAuth App 的 Client ID；普通用户不填也能用 Fine-grained Token 登录。")
+                        .size(11.8)
+                        .color(TEXT_SUB),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("导出排查问题用的诊断日志（不会记录令牌）")
+                            .size(12.8)
+                            .color(TEXT_MAIN),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ghost_button("导出诊断日志", 136.0)).clicked() {
+                            export_diag = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("日志包含最近的请求失败原因、上传步骤和错误提示；GitHub 令牌、授权码和密码不会写入日志。")
+                        .size(11.8)
+                        .color(TEXT_SUB),
+                );
+                ui.add_space(5.0);
+                ui.separator();
+                ui.add_space(3.0);
+
                 // 四、历史与本地数据
                 ui.label(
                     RichText::new("历史与本地数据")
@@ -9812,6 +10269,34 @@ impl App {
             self.execute_settings_clear(kind);
         }
 
+        if export_diag {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let suggested = format!("RepoPilot诊断日志_{}.txt", stamp);
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("导出诊断日志")
+                .set_file_name(&suggested)
+                .add_filter("文本文件", &["txt"])
+                .save_file()
+            {
+                let text = diag::export_text();
+                match std::fs::write(&path, text) {
+                    Ok(_) => {
+                        diag::log("诊断", &format!("已导出诊断日志到 {}", path.display()));
+                        self.settings_notice = Some((
+                            format!("已导出诊断日志：{}（不包含令牌）", path.display()),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.settings_notice =
+                            Some((format!("导出诊断日志失败：{}", e), true));
+                    }
+                }
+            }
+        }
         if open_config_dir {
             let dir = store::config_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -10765,6 +11250,7 @@ impl eframe::App for App {
             }
         }
         self.poll_update_messages(&ctx);
+        self.poll_device_messages(&ctx);
         if self.update_info.is_some() {
             // 让底部「发现更新」按钮保持跳动动画
             ctx.request_repaint_after(Duration::from_millis(30));
@@ -10852,6 +11338,7 @@ impl eframe::App for App {
                     if e.contains("无效") || e.contains("过期") {
                         github::clear_auth();
                     }
+                    diag::log("登录", &format!("令牌验证失败：{}", e));
                     self.login_error = Some(e);
                 }
                 Err(TryRecvError::Empty) => {
@@ -10873,6 +11360,7 @@ impl eframe::App for App {
                     }
                     Ok(PublishMsg::Done(Ok((full, url, _)))) => {
                         self.publish_busy = false;
+                        diag::log("发布", &format!("仓库创建并上传成功：{}（{}）", full, url));
                         self.publish_cancel = None;
                         self.publish_status = "上传完成".into();
                         self.publish_url = Some(url);
@@ -10900,6 +11388,7 @@ impl eframe::App for App {
                         self.publish_remaining_files = remaining_files;
                         self.publish_upload_done = done;
                         self.publish_upload_total = total;
+                        diag::log("发布", &format!("上传失败：{}", message));
                         self.publish_error = Some(message);
                         break;
                     }
@@ -10914,6 +11403,7 @@ impl eframe::App for App {
                         self.publish_busy = false;
                         self.publish_cancel = None;
                         self.publish_status.clear();
+                        diag::log("发布", &format!("发布失败：{}", e));
                         self.publish_error = Some(e);
                         break;
                     }
@@ -10941,6 +11431,7 @@ impl eframe::App for App {
                     }
                     Ok(PublishMsg::Done(Ok((url, full, verify)))) => {
                         self.release_busy = false;
+                        diag::log("发布", &format!("Release 发布成功：{}（{}）", full, url));
                         self.release_cancel = None;
                         self.release_status = "发布完成".into();
                         self.release_url = Some(url);
@@ -10971,6 +11462,7 @@ impl eframe::App for App {
                         self.release_busy = false;
                         self.release_cancel = None;
                         self.release_status.clear();
+                        diag::log("发布", &format!("Release 发布失败：{}", e));
                         self.release_error = Some(e);
                         self.start_fetch_releases(&ctx);
                         break;
@@ -10979,6 +11471,7 @@ impl eframe::App for App {
                         self.release_busy = false;
                         self.release_cancel = None;
                         self.release_status.clear();
+                        diag::log("发布", &format!("Release 附件上传失败：{}", message));
                         self.release_error = Some(message);
                         self.start_fetch_releases(&ctx);
                         break;
@@ -11838,7 +12331,9 @@ impl eframe::App for App {
                         },
                         Page::Login => match &self.github_user {
                             Some(u) => {
-                                if self.report.is_some() {
+                                if self.login_from_header {
+                                    format!("已登录 GitHub：{}", u)
+                                } else if self.report.is_some() {
                                     format!(
                                         "已登录 GitHub：{}   ·   下一步：创建仓库并上传（第 4 步）",
                                         u
@@ -11848,7 +12343,11 @@ impl eframe::App for App {
                                 }
                             }
                             None => {
-                                "第 3 步：登录 GitHub（令牌用 Windows 加密保存在本机）".to_string()
+                                if self.login_from_header {
+                                    "登录 GitHub（令牌用 Windows 加密保存在本机）".to_string()
+                                } else {
+                                    "第 3 步：登录 GitHub（令牌用 Windows 加密保存在本机）".to_string()
+                                }
                             }
                         },
                         Page::Publish => {
@@ -11926,6 +12425,7 @@ impl eframe::App for App {
                                 if self.github_user.is_some()
                                     && self.report.is_some()
                                     && !self.login_busy
+                                    && !self.login_from_header
                                     && ui
                                         .add(primary_button("下一步：创建仓库并上传 →", 196.0))
                                         .clicked()
@@ -12005,6 +12505,10 @@ impl eframe::App for App {
             });
         let from_repo_edit = self.page == Page::RepoEdit;
         if let Some(p) = nav {
+            if p == Page::Login {
+                // 从底部按钮切换到登录页时按正常流程处理（不是顶部账号下拉栏入口）
+                self.login_from_header = false;
+            }
             self.release_confirm_open = false;
             if p == Page::Publish {
                 if self.repo_name.trim().is_empty() {
@@ -12161,6 +12665,7 @@ impl eframe::App for App {
                     self.report.is_some() && !self.scanning,
                     self.token_expires_at,
                     self.login_busy,
+                    self.login_from_header,
                 );
                 ui.add_space(8.0);
                 if self.page == Page::Login {
@@ -12521,6 +13026,7 @@ impl eframe::App for App {
                 let downloading = self.update_downloading;
                 let downloaded_path = self.update_downloaded_path.clone();
                 let has_downloaded = downloaded_path.is_some();
+                let verify_note = self.update_verify_note.clone();
                 let downloaded_bytes = self.update_downloaded_bytes;
                 let total_bytes = self.update_total_bytes;
                 let speed_bps = self.update_speed_bps;
@@ -12804,9 +13310,18 @@ impl eframe::App for App {
                                         .size(12.0)
                                         .color(TEXT_SUB),
                                 );
+                                if let Some(note) = &verify_note {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(note)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(GREEN_STRONG),
+                                    );
+                                }
                                 ui.add_space(2.0);
                                 ui.label(
-                                    RichText::new("点击「立即安装并重启」，软件会自动替换成新版本并重新打开。")
+                                    RichText::new("点击「立即安装并重启」，软件会先把当前旧版本备份为 RepoPilot.exe.bak，再替换成新版本并重新打开；如果替换或启动失败会自动恢复旧版本。")
                                         .size(12.2)
                                         .color(TEXT_MAIN),
                                 );
@@ -12843,7 +13358,7 @@ impl eframe::App for App {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(format!(
-                                "下载来源：GitHub Releases（{}） · 下载完成后会校验文件大小和 SHA-256（如果 GitHub 提供了摘要）",
+                                "下载来源：GitHub Releases（{}） · 下载后校验发布来源、文件大小和 SHA-256；安装前保留旧版本备份（RepoPilot.exe.bak），替换或启动失败会自动回退旧版本",
                                 github::APP_UPDATE_REPO
                             ))
                             .size(11.5)
@@ -13330,6 +13845,7 @@ fn draw_header(
     scan_done: bool,
     token_expires_at: Option<i64>,
     login_busy: bool,
+    login_from_header: bool,
 ) -> Option<HeaderAction> {
     let mut action: Option<HeaderAction> = None;
     let (title, subtitle) = match page {
@@ -13338,7 +13854,11 @@ fn draw_header(
             "全程中文引导：扫描 → 确认清单 → 登录 → 上传源码 → 发布Release",
         ),
         Page::Login => (
-            "第 3 步 · 登录 GitHub",
+            if login_from_header {
+                "登录 GitHub"
+            } else {
+                "第 3 步 · 登录 GitHub"
+            },
             "令牌用 Windows 加密保存在本机，不会写进软件文件夹",
         ),
         Page::Publish => (

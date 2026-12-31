@@ -14,6 +14,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::diag;
 use crate::store::config_dir;
 
 const AUTH_MAGIC: &[u8] = b"GHPUB_DPAPI_V1\n";
@@ -355,6 +356,16 @@ fn curl_transport_error(code: i32, stderr: &str, action: &str) -> String {
     }
 }
 
+/// 诊断日志里只保留请求路径，不记录查询参数，避免混入令牌等敏感信息。
+fn url_path_no_query(url: &str) -> String {
+    let without_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let path = without_scheme
+        .split_once('/')
+        .map(|(_, p)| format!("/{}", p))
+        .unwrap_or_else(|| "/".to_string());
+    path.split('?').next().unwrap_or("/").to_string()
+}
+
 /// 调一次 GitHub REST API。method 例如 "GET" / "POST"，url 是完整地址。
 fn api_request(
     method: &str,
@@ -413,6 +424,8 @@ fn api_request(
         Ok(o) => o,
         Err(e) => {
             cleanup_files(&cleanup);
+            let path = url_path_no_query(url);
+            diag::log("请求", &format!("{} {} 启动失败：{}", method, path, e));
             if e.kind() == std::io::ErrorKind::NotFound {
                 return Err(
                     "系统里找不到 curl.exe，无法连接 GitHub。请使用 Windows 10 或 Windows 11。"
@@ -427,6 +440,21 @@ fn api_request(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         cleanup_files(&cleanup);
         let code = output.status.code().unwrap_or(-1);
+        let path = url_path_no_query(url);
+        diag::log(
+            "请求",
+            &format!(
+                "{} {} 网络失败（curl {}）：{}",
+                method,
+                path,
+                code,
+                if stderr.is_empty() {
+                    "无详细错误输出"
+                } else {
+                    stderr.as_str()
+                }
+            ),
+        );
         return Err(curl_transport_error(code, &stderr, "连接 GitHub "));
     }
 
@@ -448,6 +476,20 @@ fn api_request(
     let rate_limit_reset = parse_header_value(&headers, "x-ratelimit-reset")
         .and_then(|v| v.trim().parse::<i64>().ok());
     cleanup_files(&cleanup);
+    if status >= 400 {
+        let path = url_path_no_query(url);
+        let preview: String = body.chars().take(240).collect();
+        diag::log(
+            "请求",
+            &format!(
+                "{} {} 返回 HTTP {}：{}",
+                method,
+                path,
+                status,
+                preview.replace(['\r', '\n'], " ")
+            ),
+        );
+    }
     Ok(ApiResult {
         status,
         body,
@@ -642,6 +684,141 @@ fn parse_json_string(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Device Flow（账号授权登录，不需要用户手动复制令牌）
+// 需要在设置里配置 GitHub OAuth App 的 Client ID 才能启用。
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct DeviceFlowStart {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum DeviceFlowPoll {
+    Pending,
+    SlowDown,
+    Authorized(String),
+    Expired,
+    Denied,
+}
+
+fn github_web_base() -> String {
+    let v = std::env::var("GHPUB_GITHUB_WEB")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://github.com".to_string());
+    v.trim_end_matches('/').to_string()
+}
+
+fn web_form_post(path: &str, form: &str) -> Result<(u16, String), String> {
+    use std::process::Stdio;
+    let url = format!("{}{}", github_web_base(), path);
+    let mut cmd = hidden_command("curl.exe");
+    apply_curl_network(&mut cmd, None);
+    cmd.arg("-sS")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg("Accept: application/json")
+        .arg("-H")
+        .arg("User-Agent: GitHubPublisher")
+        .arg("-H")
+        .arg("Content-Type: application/x-www-form-urlencoded")
+        .arg("--data-binary")
+        .arg(form)
+        .arg("-w")
+        .arg("\n__GHPUB_STATUS__%{http_code}")
+        .arg(&url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = cmd
+        .output()
+        .map_err(|e| format!("无法启动设备授权请求：{}", e))?;
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        diag::log("授权", &format!("Device Flow 请求失败（curl {}）：{}", code, stderr));
+        return Err(curl_transport_error(code, &stderr, "连接 GitHub 授权页面 "));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let (body, status_str) = stdout
+        .rsplit_once("__GHPUB_STATUS__")
+        .ok_or_else(|| "GitHub 授权页面返回的内容看不懂。".to_string())?;
+    let status: u16 = status_str.trim().parse().unwrap_or(0);
+    Ok((status, body.trim().to_string()))
+}
+
+/// 第一步：向 GitHub 申请设备码和用户验证码。
+pub fn start_device_flow(client_id: &str) -> Result<DeviceFlowStart, String> {
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return Err("还没有配置 GitHub OAuth App Client ID。".into());
+    }
+    let form = format!(
+        "client_id={}&scope={}",
+        url_encode_component(client_id),
+        url_encode_component("repo read:user")
+    );
+    let (status, body) = web_form_post("/login/device/code", &form)?;
+    if status < 200 || status >= 300 {
+        diag::log("授权", &format!("申请设备码失败：HTTP {} {}", status, body));
+        return Err(format!("申请 GitHub 设备验证码失败：HTTP {}", status));
+    }
+    let Some(device_code) = json_get_string(&body, "device_code") else {
+        diag::log("授权", &format!("申请设备码响应缺少 device_code：{}", body));
+        return Err("GitHub 没有返回设备验证码，请检查 Client ID 是否正确。".into());
+    };
+    let Some(user_code) = json_get_string(&body, "user_code") else {
+        return Err("GitHub 没有返回用户验证码。".into());
+    };
+    let verification_uri = json_get_string(&body, "verification_uri")
+        .unwrap_or_else(|| "https://github.com/login/device".to_string());
+    Ok(DeviceFlowStart {
+        device_code,
+        user_code,
+        verification_uri,
+        expires_in: json_get_u64(&body, "expires_in").unwrap_or(900),
+        interval: json_get_u64(&body, "interval").unwrap_or(5).max(1),
+    })
+}
+
+/// 第二步：轮询 GitHub 是否已经完成授权。
+pub fn poll_device_flow(client_id: &str, device_code: &str) -> Result<DeviceFlowPoll, String> {
+    let form = format!(
+        "client_id={}&device_code={}&grant_type={}",
+        url_encode_component(client_id.trim()),
+        url_encode_component(device_code),
+        url_encode_component("urn:ietf:params:oauth:grant-type:device_code")
+    );
+    let (status, body) = web_form_post("/login/oauth/access_token", &form)?;
+    if status < 200 || status >= 300 {
+        diag::log("授权", &format!("轮询设备授权失败：HTTP {} {}", status, body));
+        return Err(format!("查询 GitHub 授权状态失败：HTTP {}", status));
+    }
+    if let Some(token) = json_get_string(&body, "access_token") {
+        if !token.trim().is_empty() {
+            return Ok(DeviceFlowPoll::Authorized(token));
+        }
+    }
+    let err = json_get_string(&body, "error").unwrap_or_default();
+    match err.as_str() {
+        "authorization_pending" => Ok(DeviceFlowPoll::Pending),
+        "slow_down" => Ok(DeviceFlowPoll::SlowDown),
+        "expired_token" => Ok(DeviceFlowPoll::Expired),
+        "access_denied" => Ok(DeviceFlowPoll::Denied),
+        other => {
+            let desc = json_get_string(&body, "error_description").unwrap_or_default();
+            diag::log("授权", &format!("设备授权返回错误：{} {}", other, desc));
+            Err(format!("GitHub 授权失败：{} {}", other, desc).trim().to_string())
+        }
+    }
 }
 
 /// 用令牌验证身份。成功返回 GitHub 用户名和令牌权限（如果能读到）。
@@ -1356,6 +1533,13 @@ pub fn upload_project_files(
         let b = branch.trim();
         if b.is_empty() { "main" } else { b }
     };
+    diag::log(
+        "上传",
+        &format!(
+            "开始上传项目文件：{}，分支 {}，共 {} 个文件",
+            repo_full_name, branch_name, total
+        ),
+    );
 
     // 1) 上传文件内容为 blob：3 个以内逐个上传，文件多时并发上传（最多 6 个同时进行）
     if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
@@ -1409,12 +1593,26 @@ pub fn upload_project_files(
     }
     let pending_len = pending.len();
     if same_skipped > 0 {
+        diag::log(
+            "上传",
+            &format!(
+                "对比仓库已有文件：跳过 {} 个内容没有变化的文件，待上传 {} 个",
+                same_skipped, pending_len
+            ),
+        );
         progress(format!(
             "对比仓库已有文件：跳过 {} 个内容没有变化的文件，只需上传 {} 个…",
             same_skipped, pending_len
         ));
     }
     if skipped > 0 {
+        diag::log(
+            "上传",
+            &format!(
+                "发现未完成上传的断点记录：跳过已上传 {} 个，继续上传 {} 个",
+                skipped, pending_len
+            ),
+        );
         progress(format!(
             "发现上次未完成的上传：跳过已上传的 {} 个文件，继续上传剩下的 {} 个…",
             skipped, pending_len
@@ -1496,14 +1694,21 @@ pub fn upload_project_files(
     }
 
     if let Some(e) = first_err {
+        diag::log("上传", &format!("上传文件内容失败：{}", e));
         return Err(e);
     }
     if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+        diag::log("上传", "上传被用户取消");
         return Err(CANCELLED_ERROR.into());
     }
     if done < total {
+        diag::log(
+            "上传",
+            &format!("上传未全部完成：完成 {} / 共 {}", done, total),
+        );
         return Err("文件没有全部上传完成，请检查网络后重试。".into());
     }
+    diag::log("上传", &format!("文件内容已上传完成：{} 个", total));
     let mut tree_entries: Vec<String> = Vec::with_capacity(total);
     for (job, sha) in jobs.iter().zip(blob_shas.iter()) {
         let sha = sha
@@ -1521,11 +1726,14 @@ pub fn upload_project_files(
         return Err(CANCELLED_ERROR.into());
     }
     progress("正在整理文件目录…".into());
+    diag::log("上传", &format!("步骤 2/4：创建文件目录（{} 个条目）", tree_entries.len()));
     let tree_body = format!("{{\"tree\":[{}]}}", tree_entries.join(","));
     let tree_url = format!("{}/repos/{}/git/trees", base, repo_full_name);
     let tree_res = api_request_retry("POST", &tree_url, Some(token), Some(&tree_body), cancel)?;
     if tree_res.status != 201 {
-        return Err(api_fail_result(&tree_res, "创建文件目录"));
+        let e = api_fail_result(&tree_res, "创建文件目录");
+        diag::log("上传", &format!("创建文件目录失败：{}", e));
+        return Err(e);
     }
     let tree_sha = json_get_string(&tree_res.body, "sha")
         .ok_or_else(|| "创建文件目录后没拿到编号。".to_string())?;
@@ -1535,6 +1743,7 @@ pub fn upload_project_files(
         return Err(CANCELLED_ERROR.into());
     }
     progress("正在生成版本记录…".into());
+    diag::log("上传", "步骤 3/4：创建版本记录（commit）");
     let commit_body = format!(
         "{{\"message\":{},\"tree\":{}}}",
         json_str("首次发布：上传项目文件（GitHub 一键发布）"),
@@ -1544,7 +1753,9 @@ pub fn upload_project_files(
     let commit_res =
         api_request_retry("POST", &commit_url, Some(token), Some(&commit_body), cancel)?;
     if commit_res.status != 201 {
-        return Err(api_fail_result(&commit_res, "生成版本记录"));
+        let e = api_fail_result(&commit_res, "生成版本记录");
+        diag::log("上传", &format!("创建版本记录失败：{}", e));
+        return Err(e);
     }
     let commit_sha = json_get_string(&commit_res.body, "sha")
         .ok_or_else(|| "生成版本记录后没拿到编号。".to_string())?;
@@ -1554,6 +1765,7 @@ pub fn upload_project_files(
         return Err(CANCELLED_ERROR.into());
     }
     progress("正在完成发布…".into());
+    diag::log("上传", &format!("步骤 4/4：更新分支 {} 指向新提交", branch_name));
     let branch = branch_name;
     let ref_body = format!("{{\"sha\":{},\"force\":true}}", json_str(&commit_sha));
     let ref_url = format!(
@@ -1562,10 +1774,16 @@ pub fn upload_project_files(
     );
     let ref_res = api_request_retry("PATCH", &ref_url, Some(token), Some(&ref_body), cancel)?;
     if ref_res.status != 200 {
-        return Err(api_fail_result(&ref_res, "更新分支"));
+        let e = api_fail_result(&ref_res, "更新分支");
+        diag::log("上传", &format!("更新分支失败：{}", e));
+        return Err(e);
     }
     // 整个仓库真正提交成功后，才删掉本机的断点记录
     remove_upload_checkpoint();
+    diag::log(
+        "上传",
+        &format!("上传完成：{}，分支 {}，共 {} 个文件", repo_full_name, branch_name, total),
+    );
     Ok(())
 }
 
@@ -2778,6 +2996,32 @@ fn parse_app_release(body: &str) -> Option<AppRelease> {
     })
 }
 
+/// 校验更新包的发布来源：Release 页面和安装包下载地址必须来自
+/// RepoPilot 的官方 GitHub 仓库（Allezs/RepoPilot），避免被替换成别的下载地址。
+pub fn validate_update_source(info: &AppUpdateInfo) -> Result<(), String> {
+    let expected_repo = APP_UPDATE_REPO;
+    let html = info.html_url.trim();
+    let html_prefix = format!("https://github.com/{}/releases/", expected_repo);
+    if !html.starts_with(&html_prefix) {
+        return Err(format!(
+            "更新来源校验失败：Release 页面地址不是官方仓库 {}（{}），已取消更新。",
+            expected_repo, html
+        ));
+    }
+    let Some(asset) = info.asset.as_ref() else {
+        return Err("这个 Release 没有可下载的 Windows 安装包。".into());
+    };
+    let download = asset.download_url.trim();
+    let download_prefix = format!("https://github.com/{}/releases/download/", expected_repo);
+    if !download.starts_with(&download_prefix) {
+        return Err(format!(
+            "更新来源校验失败：安装包下载地址不是官方仓库 {} 的 Release 附件（{}），已取消更新。",
+            expected_repo, download
+        ));
+    }
+    Ok(())
+}
+
 /// 检查软件自己的公开仓库最新 Release 是否比当前版本新。
 /// 不需要登录（公开仓库匿名可读）；没有新版本或还没发布过 Release 时返回 None。
 pub fn check_app_update() -> Result<Option<AppUpdateInfo>, String> {
@@ -2830,10 +3074,15 @@ where
     }
     let _ = fs::remove_file(dest);
 
+    diag::log("更新", &format!("开始下载更新安装包：{} 字节，目标 {}", expected_size, dest.display()));
     let mut cmd = hidden_command("curl.exe");
     apply_curl_network(&mut cmd, Some(1800));
     cmd.arg("-sS")
         .arg("-L")
+        .arg("--max-redirs")
+        .arg("5")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("--fail")
         .arg("--retry")
         .arg("2")
@@ -2905,20 +3154,27 @@ where
     }
     if expected_size > 0 && actual_size != expected_size {
         let _ = fs::remove_file(dest);
-        return Err(format!(
+        let msg = format!(
             "下载的文件大小和 GitHub 上记录的不一致（应为 {}，实际 {}），已删除损坏的文件，请重试。",
             expected_size, actual_size
-        ));
+        );
+        diag::log("更新", &msg);
+        return Err(msg);
     }
-    if let Some(expected) = expected_digest.and_then(normalize_sha256_digest) {
-        let actual = sha256_file_hex(dest, "新版本安装包")?;
-        if actual != expected {
-            let _ = fs::remove_file(dest);
-            return Err(
-                "下载文件的 SHA-256 校验值不对，文件可能不完整，已删除损坏的文件，请重试。".into(),
-            );
-        }
+    let Some(expected) = expected_digest.and_then(normalize_sha256_digest) else {
+        let _ = fs::remove_file(dest);
+        let msg = "GitHub 没有提供这个安装包的 SHA-256 校验值，无法确认文件完整性，已取消更新并删除下载的文件。请打开 Release 页面手动核对后下载。".to_string();
+        diag::log("更新", &msg);
+        return Err(msg);
+    };
+    let actual = sha256_file_hex(dest, "新版本安装包")?;
+    if actual != expected {
+        let _ = fs::remove_file(dest);
+        let msg = "下载文件的 SHA-256 校验值不对，文件可能不完整或被替换，已删除损坏的文件，请重试。".to_string();
+        diag::log("更新", &msg);
+        return Err(msg);
     }
+    diag::log("更新", "SHA-256 与 GitHub Release 摘要一致");
     let mut magic = [0u8; 2];
     let ok_magic = fs::File::open(dest)
         .ok()
@@ -2931,6 +3187,7 @@ where
         );
     }
     progress(actual_size);
+    diag::log("更新", &format!("更新安装包下载并校验完成：{} 字节", actual_size));
     Ok(())
 }
 
@@ -4653,6 +4910,36 @@ mod tests {
     }
 
     #[test]
+    fn update_source_validation_rejects_untrusted_urls() {
+        let good = AppUpdateInfo {
+            tag_name: "v9.9.9".into(),
+            new_version: "9.9.9".into(),
+            current_version: "0.0.1".into(),
+            title: "t".into(),
+            notes: String::new(),
+            html_url: "https://github.com/Allezs/RepoPilot/releases/tag/v9.9.9".into(),
+            published_at: String::new(),
+            asset: Some(AppUpdateAsset {
+                name: "RepoPilot.exe".into(),
+                size: 10,
+                download_url: "https://github.com/Allezs/RepoPilot/releases/download/v9.9.9/RepoPilot.exe".into(),
+                digest: Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            }),
+        };
+        assert!(validate_update_source(&good).is_ok());
+        let mut bad_html = good.clone();
+        bad_html.html_url = "https://evil.example/Allezs/RepoPilot/releases/tag/v9.9.9".into();
+        assert!(validate_update_source(&bad_html).is_err());
+        let mut bad_dl = good.clone();
+        bad_dl.asset.as_mut().unwrap().download_url = "https://evil.example/RepoPilot.exe".into();
+        assert!(validate_update_source(&bad_dl).is_err());
+        let mut other_repo = good.clone();
+        other_repo.asset.as_mut().unwrap().download_url =
+            "https://github.com/other/RepoPilot/releases/download/v9.9.9/RepoPilot.exe".into();
+        assert!(validate_update_source(&other_repo).is_err());
+    }
+
+    #[test]
     fn app_update_check_and_download_against_mock_server() {
         use std::io::Write;
         use std::net::TcpListener;
@@ -4724,6 +5011,53 @@ mod tests {
         assert_eq!(last_bytes, exe_data.len() as u64);
         let _ = fs::remove_dir_all(&root);
         std::env::remove_var("GHPUB_GITHUB_API");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn device_flow_against_mock_server() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (head, _body) = read_http(&mut stream);
+                let first = head.lines().next().unwrap_or("");
+                let body = if i == 0 && first.contains("/login/device/code") {
+                    r#"{"device_code":"dev123","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#
+                } else if i == 1 && first.contains("/login/oauth/access_token") {
+                    r#"{"error":"authorization_pending","error_description":"waiting"}"#
+                } else if i == 2 && first.contains("/login/oauth/access_token") {
+                    r#"{"access_token":"gho_test_token","token_type":"bearer","scope":"repo"}"#
+                } else {
+                    r#"{"error":"unexpected"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        std::env::set_var("GHPUB_GITHUB_WEB", format!("http://127.0.0.1:{}", port));
+        let start = start_device_flow("Ov23liTest").unwrap();
+        assert_eq!(start.user_code, "ABCD-1234");
+        assert_eq!(start.device_code, "dev123");
+        assert!(matches!(
+            poll_device_flow("Ov23liTest", &start.device_code).unwrap(),
+            DeviceFlowPoll::Pending
+        ));
+        match poll_device_flow("Ov23liTest", &start.device_code).unwrap() {
+            DeviceFlowPoll::Authorized(t) => assert_eq!(t, "gho_test_token"),
+            other => panic!("应授权成功，实际 {:?}", other),
+        }
+        std::env::remove_var("GHPUB_GITHUB_WEB");
         server.join().unwrap();
     }
 
