@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "github-publisher"
-version = "0.32.3"
+version = "0.32.4"
 dependencies = [
  "eframe",
  "image",

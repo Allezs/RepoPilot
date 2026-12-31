@@ -7664,6 +7664,12 @@ impl eframe::App for App {
                                     {
                                         nav = Some(Page::Login);
                                     }
+                                    if ui
+                                        .add(primary_button("去第 5 步：发布Release →", 196.0))
+                                        .clicked()
+                                    {
+                                        nav = Some(Page::Release);
+                                    }
                                 }
                             }
                         }
@@ -7676,6 +7682,7 @@ impl eframe::App for App {
                     });
                 });
             });
+        let from_repo_edit = self.page == Page::RepoEdit;
         if let Some(p) = nav {
             self.release_confirm_open = false;
             if p == Page::Publish {
@@ -7700,6 +7707,10 @@ impl eframe::App for App {
                 self.latest_note = None;
                 self.latest_error = None;
                 self.prepare_release_fields(false);
+                // 从编辑仓库文件页跳过来时，默认发布当前正在编辑的那个仓库
+                if from_repo_edit && !self.edit_repo_name.trim().is_empty() {
+                    self.release_repo_name = self.edit_repo_name.trim().to_string();
+                }
                 self.auto_title_fetch_wanted = true;
                 // 进入第 5 步时自动读取一次账号里已有的仓库，列表出来就能直接选
                 if self.github_user.is_some()
