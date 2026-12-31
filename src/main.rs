@@ -1064,6 +1064,9 @@ struct App {
     latest_rx: Receiver<(bool, Result<Option<github::LatestReleaseSummary>, String>)>,
     /// 进入第 5 步、换仓库或重新扫描后，用上次 Release 的标题自动填一次发布标题
     auto_title_fetch_wanted: bool,
+    /// 第 5 步切换仓库后，如果从第 1 步历史记录里自动切换了本地文件夹，
+    /// 记录目标仓库 full_name，等扫描完成后把发布表单刷新成这个文件夹的内容
+    release_after_scan_for: Option<String>,
     release_busy: bool,
     release_status: String,
     release_error: Option<String>,
@@ -1376,6 +1379,7 @@ impl App {
             latest_tx,
             latest_rx,
             auto_title_fetch_wanted: false,
+            release_after_scan_for: None,
             release_busy: false,
             release_status: String::new(),
             release_error: None,
@@ -4533,6 +4537,26 @@ impl App {
     /// 仓库名（上次上传过的 / 第 4 步刚上传的 / 项目建议名）、版本号、标题、更新说明、安装包勾选。
     /// force_refresh 为 true 表示刚刚重新扫描过本地文件夹（包括同一个文件夹再扫一次），
     /// 即使还是同一个文件夹也按最新扫描结果刷新版本号、标题、更新说明和自动找到的安装包勾选。
+    /// 第 5 步切换到一个没有关联本地文件夹的仓库时，清空沿用上一个项目的内容，
+    /// 避免把上一个仓库的版本号/说明/附件带到这个仓库。
+    fn reset_release_fields_for_repo_switch(&mut self) {
+        self.release_fields_ready = false;
+        self.release_root = None;
+        self.release_tag.clear();
+        self.release_title.clear();
+        self.release_title_auto_value.clear();
+        self.release_notes.clear();
+        self.release_selected.clear();
+        self.release_manual_files.clear();
+        self.release_manual_selected.clear();
+        self.latest_note = None;
+        self.latest_error = None;
+        self.release_error = None;
+        self.release_status.clear();
+        self.release_url = None;
+        self.release_full_name = None;
+    }
+
     fn prepare_release_fields(&mut self, force_refresh: bool) {
         let Some(root) = self.report.as_ref().map(|r| r.root.clone()) else {
             // 没有扫描本地文件夹也可以直接发 Release：给一份空的默认表单
@@ -7304,7 +7328,46 @@ impl App {
                         {
                             self.release_saved_full = None;
                         }
-                        self.release_repo_name = n;
+                        self.release_repo_name = n.clone();
+                        self.release_manual_files.clear();
+                        self.release_manual_selected.clear();
+                        let full = format!("{}/{}", user, n);
+                        // 和「编辑仓库文件」一样：优先看当前第 1 步文件夹是否就是这个仓库的，
+                        // 否则到第 1 步历史记录里找有关联仓库识别文件的本地文件夹，找到就自动切换并扫描，
+                        // 扫描完成后刷新版本标签、标题、更新说明、附件勾选等发布表单内容。
+                        let linked_current = self.local_root_for_repo(&full).is_some();
+                        let history_target = if linked_current {
+                            None
+                        } else {
+                            store::find_history_folder_for_repo(
+                                &full,
+                                self.settings.folder_history_max,
+                            )
+                        };
+                        if linked_current {
+                            self.prepare_release_fields(true);
+                            self.release_repo_name = n.clone();
+                            self.release_saved_full = Some(full.clone());
+                        } else if let Some(folder) = history_target {
+                            if self
+                                .report
+                                .as_ref()
+                                .map(|r| r.root == folder)
+                                .unwrap_or(false)
+                            {
+                                self.prepare_release_fields(true);
+                                self.release_repo_name = n.clone();
+                                self.release_saved_full = Some(full.clone());
+                            } else {
+                                self.release_after_scan_for = Some(full.clone());
+                                self.path_input = folder.display().to_string();
+                                if !self.scanning {
+                                    self.start_scan(folder, ctx);
+                                }
+                            }
+                        } else {
+                            self.reset_release_fields_for_repo_switch();
+                        }
                         self.auto_title_fetch_wanted = true;
                         repo_edited = true;
                     }
@@ -11721,17 +11784,26 @@ impl eframe::App for App {
                             summary.tag_name, next
                         ));
                     } else {
+                        let tag_now = self.release_tag.trim().to_string();
+                        let tag_for_title = if tag_now.is_empty() {
+                            next_release_tag(&summary.tag_name)
+                        } else {
+                            tag_now.clone()
+                        };
                         let title_is_auto = self.release_title.trim().is_empty()
                             || self.release_title == self.release_title_auto_value;
                         if title_is_auto {
                             if let Some(title) = release_title_from_previous(
                                 &summary.title,
                                 &summary.tag_name,
-                                self.release_tag.trim(),
+                                &tag_for_title,
                             ) {
                                 self.release_title = title.clone();
                                 self.release_title_auto_value = title;
                             }
+                        }
+                        if tag_now.is_empty() {
+                            self.release_tag = tag_for_title;
                         }
                     }
                 }
@@ -11745,6 +11817,14 @@ impl eframe::App for App {
                         self.latest_note = Some(
                             "这个仓库还没有发布过 Release，可以先用 v1.0.0 发布第一版。".into(),
                         );
+                    } else if self.release_tag.trim().is_empty() {
+                        // 切换到没有关联本地文件夹的仓库时，给一份默认版本号和标题，用户可以直接改
+                        self.release_tag = "v1.0.0".into();
+                        if self.release_title.trim().is_empty() {
+                            let title = self.default_release_title_for_tag("v1.0.0");
+                            self.release_title = title.clone();
+                            self.release_title_auto_value = title;
+                        }
                     }
                 }
                 Ok((manual, Err(e))) => {
@@ -12276,6 +12356,21 @@ impl eframe::App for App {
                     // 同一个本地文件夹重新扫描后，第 5 步的版本号、更新说明和安装包列表也要跟着刷新
                     self.prepare_release_fields(true);
                     self.auto_title_fetch_wanted = true;
+                    if let Some(full) = self.release_after_scan_for.take() {
+                        let marker_matches = self
+                            .report
+                            .as_ref()
+                            .and_then(|r| store::load_repo_marker(&r.root))
+                            .map(|m| store::repo_marker_matches(&m, &full))
+                            .unwrap_or(false);
+                        if marker_matches {
+                            if let Some((_, n)) = full.split_once('/') {
+                                self.release_repo_name = n.to_string();
+                            }
+                            self.release_saved_full = Some(full);
+                            self.auto_title_fetch_wanted = true;
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     self.scanning = false;
