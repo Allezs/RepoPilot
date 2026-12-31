@@ -4,13 +4,15 @@
 //! 令牌使用 Windows 自带的 DPAPI（当前 Windows 用户绑定）加密后保存在
 //! %APPDATA%\GitHubPublisher\auth.dat，不会以明文写入磁盘，也不会写进用户的软件文件夹。
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
+use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::store::config_dir;
 
@@ -56,12 +58,19 @@ pub struct UserInfo {
     pub login: String,
     /// GitHub 返回的 X-OAuth-Scopes（细粒度令牌可能没有这个响应头）
     pub scopes: Option<String>,
+    /// GitHub 返回的 github-authentication-token-expiration（UTC Unix 秒数）；
+    /// 没有设置过期时间或该类型令牌不上报时为空
+    pub token_expires_at: Option<i64>,
 }
 
 struct ApiResult {
     status: u16,
     body: String,
     scopes: Option<String>,
+    token_expires_at: Option<i64>,
+    retry_after: Option<u64>,
+    rate_limit_remaining: Option<u32>,
+    rate_limit_reset: Option<i64>,
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -253,6 +262,99 @@ fn temp_path(tag: &str) -> PathBuf {
     ))
 }
 
+/// 网络连接设置：代理地址（留空 = 使用系统/环境默认）和 API 超时秒数。
+/// 在启动时和设置窗口修改后通过 set_network_config 更新，所有 curl 请求统一使用。
+#[derive(Clone, Debug)]
+struct NetworkConfig {
+    proxy: String,
+    timeout_secs: u64,
+}
+
+static NETWORK_CONFIG: std::sync::OnceLock<std::sync::Mutex<NetworkConfig>> = std::sync::OnceLock::new();
+
+fn network_config_cell() -> &'static std::sync::Mutex<NetworkConfig> {
+    NETWORK_CONFIG.get_or_init(|| {
+        std::sync::Mutex::new(NetworkConfig {
+            proxy: String::new(),
+            timeout_secs: 40,
+        })
+    })
+}
+
+/// 设置全局网络代理和超时时间（由设置界面调用）。
+pub fn set_network_config(proxy: &str, timeout_secs: u64) {
+    if let Ok(mut cfg) = network_config_cell().lock() {
+        cfg.proxy = proxy.trim().to_string();
+        cfg.timeout_secs = timeout_secs.clamp(5, 300);
+    }
+}
+
+fn network_config() -> NetworkConfig {
+    network_config_cell()
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or(NetworkConfig {
+            proxy: String::new(),
+            timeout_secs: 40,
+        })
+}
+
+/// 统一给 curl 加上连接超时、总超时和代理参数。
+/// max_time 为 None 时使用设置里的超时时间（API 请求）；下载/上传大文件传 Some(1800)。
+fn apply_curl_network(cmd: &mut Command, max_time: Option<u64>) {
+    let cfg = network_config();
+    cmd.arg("--connect-timeout")
+        .arg(cfg.timeout_secs.to_string())
+        .arg("--max-time")
+        .arg(max_time.unwrap_or(cfg.timeout_secs).to_string());
+    if !cfg.proxy.is_empty() {
+        cmd.arg("--proxy").arg(&cfg.proxy);
+    }
+}
+
+/// 把 curl 的失败退出码翻译成用户能看懂的说明。
+fn curl_transport_error(code: i32, stderr: &str, action: &str) -> String {
+    let cfg = network_config();
+    let proxy_hint = if cfg.proxy.is_empty() {
+        "如果网络需要代理，可以到「设置 → 网络与连接」填写代理地址".to_string()
+    } else {
+        format!("当前设置的代理是 {}，请检查代理地址是否能正常访问 GitHub", cfg.proxy)
+    };
+    match code {
+        28 => format!(
+            "{}超时了（已超过设置的 {} 秒）。网络较慢时，可以到「设置 → 网络与连接」调大超时时间；{}。",
+            action, cfg.timeout_secs, proxy_hint
+        ),
+        5 => format!(
+            "{}失败：代理服务器地址解析不了（curl 5）。{}。",
+            action, proxy_hint
+        ),
+        6 => format!(
+            "{}失败：找不到 GitHub 服务器地址（curl 6），请检查电脑网络或 DNS；{}。",
+            action, proxy_hint
+        ),
+        7 => format!(
+            "{}失败：连不上 GitHub 或代理服务器（curl 7）。{}。",
+            action, proxy_hint
+        ),
+        35 | 51 | 53 | 54 | 58 | 59 | 60 | 66 | 77 | 80 | 83 | 90 | 91 => format!(
+            "{}失败：连接 GitHub 时 SSL/TLS 握手或证书校验失败（curl {}）。请检查系统时间、代理设置或公司网络证书；{}。",
+            action, code, proxy_hint
+        ),
+        18 | 52 | 55 | 56 => format!(
+            "{}失败：网络连接中途断开（curl {}），请检查网络或代理是否稳定后重试。",
+            action, code
+        ),
+        _ => {
+            if stderr.is_empty() {
+                format!("{}失败（curl 错误码 {}），请检查网络或代理设置后重试。", action, code)
+            } else {
+                format!("{}失败（curl {}）：{}", action, code, stderr)
+            }
+        }
+    }
+}
+
 /// 调一次 GitHub REST API。method 例如 "GET" / "POST"，url 是完整地址。
 fn api_request(
     method: &str,
@@ -261,9 +363,8 @@ fn api_request(
     body: Option<&str>,
 ) -> Result<ApiResult, String> {
     let mut cmd = hidden_command("curl.exe");
+    apply_curl_network(&mut cmd, None);
     cmd.arg("-sS")
-        .arg("--max-time")
-        .arg("40")
         .arg("-X")
         .arg(method)
         .arg("-H")
@@ -326,15 +427,7 @@ fn api_request(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         cleanup_files(&cleanup);
         let code = output.status.code().unwrap_or(-1);
-        return Err(if code == 28 {
-            "连接 GitHub 超时了，请检查网络后重试。".to_string()
-        } else if code == 6 || code == 7 {
-            "连不上 GitHub，请检查网络或代理设置后重试。".to_string()
-        } else if stderr.is_empty() {
-            format!("连接 GitHub 失败（curl 错误码 {}）。", code)
-        } else {
-            format!("连接 GitHub 失败：{}", stderr)
-        });
+        return Err(curl_transport_error(code, &stderr, "连接 GitHub "));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -344,15 +437,40 @@ fn api_request(
     let status: u16 = status_str.trim().parse().unwrap_or(0);
     let body = body_part.trim_end_matches(['\r', '\n']).to_string();
 
-    let scopes = fs::read_to_string(&hdr_path)
-        .ok()
-        .and_then(|h| parse_scopes(&h));
+    let headers = fs::read_to_string(&hdr_path).unwrap_or_default();
+    let scopes = parse_scopes(&headers);
+    let token_expires_at = parse_header_value(&headers, "github-authentication-token-expiration")
+        .and_then(|v| parse_github_time(&v));
+    let retry_after = parse_header_value(&headers, "retry-after")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let rate_limit_remaining = parse_header_value(&headers, "x-ratelimit-remaining")
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    let rate_limit_reset = parse_header_value(&headers, "x-ratelimit-reset")
+        .and_then(|v| v.trim().parse::<i64>().ok());
     cleanup_files(&cleanup);
     Ok(ApiResult {
         status,
         body,
         scopes,
+        token_expires_at,
+        retry_after,
+        rate_limit_remaining,
+        rate_limit_reset,
     })
+}
+
+fn parse_header_value(headers: &str, name: &str) -> Option<String> {
+    for line in headers.lines() {
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case(name) {
+                let v = value.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_scopes(headers: &str) -> Option<String> {
@@ -366,6 +484,112 @@ fn parse_scopes(headers: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn is_rate_limited_result(res: &ApiResult) -> bool {
+    if res.status == 429 {
+        return true;
+    }
+    if res.status != 403 {
+        return false;
+    }
+    if res.rate_limit_remaining == Some(0) {
+        return true;
+    }
+    let msg = json_get_string(&res.body, "message")
+        .unwrap_or_default()
+        .to_lowercase();
+    msg.contains("rate limit")
+}
+
+/// 判断这次响应是否适合自动重试；返回需要等待的秒数（None 表示不重试或等待太久）
+fn retry_wait_secs(res: &ApiResult, attempt: usize) -> Option<u64> {
+    if is_rate_limited_result(res) {
+        let wait = if let Some(secs) = res.retry_after {
+            secs
+        } else if res.rate_limit_remaining == Some(0) {
+            res.rate_limit_reset
+                .map(|reset| (reset - now_unix_secs()).max(0) as u64)
+                .unwrap_or(60)
+        } else {
+            2u64.saturating_mul(1u64 << attempt.min(3))
+        };
+        // 等待太久就不在后台死等，直接把明确的恢复时间告诉用户，让用户稍后点击继续
+        if wait > 30 {
+            return None;
+        }
+        return Some(wait.max(1));
+    }
+    if res.status >= 500 {
+        return Some((1u64 << attempt.min(3)).max(1));
+    }
+    None
+}
+
+fn is_transient_transport_error(err: &str) -> bool {
+    err.contains("超时") || err.contains("连不上") || err.contains("连接 GitHub 失败")
+}
+
+fn sleep_cancelable(seconds: u64, cancel: Option<&AtomicBool>) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
+    }
+}
+
+/// 带自动重试的 API 请求：网络临时失败、5xx、短时间限流会自动等待后重试（最多 3 次）；
+/// 如果 GitHub 给出的等待时间较长，则不阻塞线程，交给调用方展示明确的恢复提示。
+fn api_request_retry(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ApiResult, String> {
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 0..MAX_ATTEMPTS {
+        if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+            return Err(CANCELLED_ERROR.into());
+        }
+        match api_request(method, url, token, body) {
+            Ok(res) => {
+                let last_attempt = attempt + 1 >= MAX_ATTEMPTS;
+                if !last_attempt {
+                    if let Some(wait) = retry_wait_secs(&res, attempt) {
+                        if sleep_cancelable(wait, cancel) {
+                            return Err(CANCELLED_ERROR.into());
+                        }
+                        continue;
+                    }
+                }
+                return Ok(res);
+            }
+            Err(e) => {
+                let last_attempt = attempt + 1 >= MAX_ATTEMPTS;
+                if last_attempt || !is_transient_transport_error(&e) {
+                    return Err(e);
+                }
+                if sleep_cancelable(1u64 << attempt.min(3), cancel) {
+                    return Err(CANCELLED_ERROR.into());
+                }
+            }
+        }
+    }
+    Err("连接 GitHub 重试多次后仍然失败，请检查网络后重试。".into())
 }
 
 /// 从 JSON 文本里取一个字符串字段（够用即可，不引入完整 JSON 库）
@@ -438,6 +662,7 @@ pub fn get_user(token: &str) -> Result<UserInfo, String> {
             Ok(UserInfo {
                 login,
                 scopes: res.scopes,
+                token_expires_at: res.token_expires_at,
             })
         }
         401 => Err("令牌无效、填错了或者已经过期。请重新生成令牌，确认完整复制后再试。".into()),
@@ -599,6 +824,227 @@ pub struct RepoInfo {
     pub default_branch: String,
 }
 
+/// 第 4 步上传源码时的断点记录：仓库已经创建、部分文件已经上传时保存，
+/// 失败或取消后再次点击可以从断点继续，只补传还没上传的文件。
+#[derive(Clone, Debug)]
+pub struct UploadCheckpoint {
+    pub root: String,
+    pub repo_full_name: String,
+    blobs: HashMap<String, String>,
+}
+
+fn checkpoint_path() -> PathBuf {
+    config_dir().join("upload_checkpoint.txt")
+}
+
+fn same_root(a: &str, b: &Path) -> bool {
+    let a = a.trim_end_matches(['\\', '/']);
+    let b = b.to_string_lossy();
+    let b = b.trim_end_matches(['\\', '/']);
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+fn read_upload_checkpoint() -> Option<UploadCheckpoint> {
+    let text = fs::read_to_string(checkpoint_path()).ok()?;
+    let mut root = String::new();
+    let mut repo_full_name = String::new();
+    let mut version_ok = false;
+    let mut blobs = HashMap::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        if let Some(v) = line.strip_prefix("version=") {
+            version_ok = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("root=") {
+            root = v.to_string();
+        } else if let Some(v) = line.strip_prefix("repo=") {
+            repo_full_name = v.to_string();
+        } else if let Some(rest) = line.strip_prefix("B\t") {
+            if let Some((sha, path)) = rest.split_once('\t') {
+                if !sha.is_empty() && !path.is_empty() {
+                    blobs.insert(path.to_string(), sha.to_string());
+                }
+            }
+        }
+    }
+    if !version_ok || root.is_empty() || repo_full_name.is_empty() {
+        return None;
+    }
+    Some(UploadCheckpoint {
+        root,
+        repo_full_name,
+        blobs,
+    })
+}
+
+fn write_upload_checkpoint_header(
+    root: &Path,
+    repo_full_name: &str,
+    html_url: &str,
+    branch: &str,
+) -> Result<(), String> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建上传进度目录：{}", e))?;
+    let text = format!(
+        "version=1\nroot={}\nrepo={}\nurl={}\nbranch={}\n",
+        root.display(),
+        repo_full_name,
+        html_url,
+        branch
+    );
+    fs::write(checkpoint_path(), text).map_err(|e| format!("无法保存上传进度：{}", e))
+}
+
+fn append_upload_checkpoint_blob(path: &str, sha: &str) {
+    if path.contains(['\t', '\n', '\r']) || sha.contains(['\t', '\n', '\r']) {
+        return;
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(checkpoint_path())
+    {
+        let _ = writeln!(f, "B\t{}\t{}", sha, path);
+    }
+}
+
+/// 查找和当前本地文件夹、目标仓库匹配的未完成上传记录
+pub fn load_upload_checkpoint_repo(
+    root: &Path,
+    repo_full_name: &str,
+) -> Option<UploadCheckpoint> {
+    let cp = read_upload_checkpoint()?;
+    if same_root(&cp.root, root) && cp.repo_full_name.eq_ignore_ascii_case(repo_full_name) {
+        Some(cp)
+    } else {
+        None
+    }
+}
+
+/// 统计断点记录里已经上传成功的文件数（用于失败后告诉用户已保留多少进度）。
+#[allow(dead_code)]
+pub fn upload_checkpoint_blob_count(root: &Path, repo_full_name: &str) -> usize {
+    read_upload_checkpoint()
+        .filter(|cp| same_root(&cp.root, root) && cp.repo_full_name.eq_ignore_ascii_case(repo_full_name))
+        .map(|cp| cp.blobs.len())
+        .unwrap_or(0)
+}
+
+/// 返回断点记录里已经上传成功的文件路径集合（小写原路径），用于列出尚未上传的失败清单。
+pub fn upload_checkpoint_paths(root: &Path, repo_full_name: &str) -> std::collections::HashSet<String> {
+    read_upload_checkpoint()
+        .filter(|cp| same_root(&cp.root, root) && cp.repo_full_name.eq_ignore_ascii_case(repo_full_name))
+        .map(|cp| cp.blobs.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub fn init_upload_checkpoint(
+    root: &Path,
+    repo_full_name: &str,
+    html_url: &str,
+    branch: &str,
+) {
+    let _ = write_upload_checkpoint_header(root, repo_full_name, html_url, branch);
+}
+
+pub fn remove_upload_checkpoint() {
+    let _ = fs::remove_file(checkpoint_path());
+}
+
+/// 修改已有仓库的设置：仓库名（重命名）、简介、公开/私有。
+#[derive(Clone, Debug)]
+pub struct RepoUpdateResult {
+    pub full_name: String,
+    pub html_url: String,
+    pub description: String,
+    pub private: bool,
+}
+
+pub fn update_repo_settings(
+    token: &str,
+    repo_full_name: &str,
+    new_name: &str,
+    description: &str,
+    private: bool,
+) -> Result<RepoUpdateResult, String> {
+    let name = validate_repo_name(new_name)?;
+    let url = format!("{}/repos/{}", api_base(), repo_full_name);
+    let body = format!(
+        "{{\"name\":{},\"description\":{},\"private\":{}}}",
+        json_str(&name),
+        json_str(description.trim()),
+        if private { "true" } else { "false" }
+    );
+    let res = api_request_retry("PATCH", &url, Some(token), Some(&body), None)?;
+    if res.status != 200 {
+        let lower = res.body.to_lowercase();
+        if res.status == 422 && (lower.contains("already_exists") || lower.contains("already exists")) {
+            return Err(format!("仓库名「{}」已经被占用了，请换一个名字。", name));
+        }
+        if res.status == 404 {
+            return Err(format!(
+                "找不到仓库「{}」（404）。请刷新仓库列表后再试。",
+                repo_full_name
+            ));
+        }
+        return Err(api_fail_result(&res, "修改仓库设置"));
+    }
+    let full_name = json_get_string(&res.body, "full_name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let owner = repo_full_name.split_once('/').map(|(o, _)| o).unwrap_or("");
+            format!("{}/{}", owner, name)
+        });
+    let html_url = json_get_string(&res.body, "html_url")
+        .unwrap_or_else(|| format!("https://github.com/{}", full_name));
+    let description = json_get_string(&res.body, "description").unwrap_or_else(|| description.trim().to_string());
+    let private = json_get_bool(&res.body, "private").unwrap_or(private);
+    Ok(RepoUpdateResult {
+        full_name,
+        html_url,
+        description,
+        private,
+    })
+}
+
+/// 删除整个仓库（不可恢复）。需要令牌有删除仓库的权限（classic 令牌需要 delete_repo 权限）。
+pub fn delete_repo(token: &str, repo_full_name: &str) -> Result<(), String> {
+    let url = format!("{}/repos/{}", api_base(), repo_full_name);
+    let res = api_request("DELETE", &url, Some(token), None)?;
+    if res.status == 204 {
+        return Ok(());
+    }
+    if res.status == 404 {
+        return Err(format!(
+            "找不到仓库「{}」（404），可能已经被删除了；请刷新仓库列表。",
+            repo_full_name
+        ));
+    }
+    Err(api_fail_result(&res, "删除仓库"))
+}
+
+/// 检查一个仓库是否存在；存在时返回它的默认分支和地址
+pub fn get_repo_info(token: &str, repo_full_name: &str) -> Result<Option<RepoInfo>, String> {
+    let url = format!("{}/repos/{}", api_base(), repo_full_name);
+    let res = api_request_retry("GET", &url, Some(token), None, None)?;
+    match res.status {
+        200 => {
+            let full = json_get_string(&res.body, "full_name")
+                .unwrap_or_else(|| repo_full_name.to_string());
+            let html_url = json_get_string(&res.body, "html_url")
+                .unwrap_or_else(|| format!("https://github.com/{}", full));
+            let default_branch = json_get_string(&res.body, "default_branch")
+                .filter(|b| !b.trim().is_empty())
+                .unwrap_or_else(|| "main".into());
+            Ok(Some(RepoInfo {
+                full_name: full,
+                html_url,
+                default_branch,
+            }))
+        }
+        404 => Ok(None),
+        _ => Err(api_fail_result(&res, "检查上次创建的仓库")),
+    }
+}
+
 fn api_fail(status: u16, body: &str, action: &str) -> String {
     let msg = json_get_string(body, "message").unwrap_or_default();
     let lower = msg.to_lowercase();
@@ -613,6 +1059,7 @@ fn api_fail(status: u16, body: &str, action: &str) -> String {
                 format!("GitHub 拒绝了这次操作（403）。{}", msg)
             }
         }
+        429 => "GitHub 暂时限制了请求频率，请稍等一会儿再试。".into(),
         404 => format!("找不到对应的 GitHub 仓库（404）。{}", msg),
         422 => {
             if lower.contains("already exists") || lower.contains("name already exists") {
@@ -629,6 +1076,41 @@ fn api_fail(status: u16, body: &str, action: &str) -> String {
             }
         }
     }
+}
+
+/// 比 api_fail 更具体的错误信息：把限流的恢复时间、5xx 服务器错误说清楚
+fn api_fail_result(res: &ApiResult, action: &str) -> String {
+    if is_rate_limited_result(res) {
+        let keep_hint = "已上传的进度会保留，稍后再次点击「创建仓库并上传」可以继续。";
+        if let Some(secs) = res.retry_after {
+            return format!(
+                "GitHub 限制请求太频繁（HTTP {}），请等待约 {} 秒后再试。{}",
+                res.status, secs, keep_hint
+            );
+        }
+        if res.rate_limit_remaining == Some(0) {
+            if let Some(reset) = res.rate_limit_reset {
+                let wait = (reset - now_unix_secs()).max(0);
+                let mins = (wait + 59) / 60;
+                return format!(
+                    "GitHub API 请求次数已用完（每小时最多 5000 次），预计约 {} 分钟后恢复。{}",
+                    mins.max(1),
+                    keep_hint
+                );
+            }
+            return format!("GitHub API 请求次数已用完，请过一段时间再试。{}", keep_hint);
+        }
+        return format!("GitHub 暂时限制了请求频率，请过一会儿再试。{}", keep_hint);
+    }
+    if res.status >= 500 {
+        return format!(
+            "GitHub 服务器暂时出错（HTTP {}），{}。{}",
+            res.status,
+            action,
+            "已上传的进度会保留，稍后再次点击「创建仓库并上传」可以继续。"
+        );
+    }
+    api_fail(res.status, &res.body, action)
 }
 
 /// 校验仓库名：GitHub 仓库名最稳妥的写法是英文、数字和 - _ .，不能有空格和中文
@@ -819,6 +1301,7 @@ fn upload_blob_job(
     base: &str,
     repo_full_name: &str,
     job: &BlobUploadJob,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
     let bytes = match &job.source {
         BlobJobSource::File(path) => {
@@ -831,13 +1314,9 @@ fn upload_blob_job(
         json_str(&base64_encode(&bytes))
     );
     let url = format!("{}/repos/{}/git/blobs", base, repo_full_name);
-    let res = api_request("POST", &url, Some(token), Some(&body))?;
+    let res = api_request_retry("POST", &url, Some(token), Some(&body), cancel)?;
     if res.status != 201 {
-        return Err(api_fail(
-            res.status,
-            &res.body,
-            &format!("上传文件 {}", job.path),
-        ));
+        return Err(api_fail_result(&res, &format!("上传文件 {}", job.path)));
     }
     json_get_string(&res.body, "sha")
         .ok_or_else(|| format!("上传文件 {} 后没拿到 GitHub 返回的编号。", job.path))
@@ -873,83 +1352,148 @@ pub fn upload_project_files(
         });
     }
     let total = jobs.len();
+    let branch_name = {
+        let b = branch.trim();
+        if b.is_empty() { "main" } else { b }
+    };
 
     // 1) 上传文件内容为 blob：3 个以内逐个上传，文件多时并发上传（最多 6 个同时进行）
     if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
         return Err(CANCELLED_ERROR.into());
     }
     let base = api_base();
+    let mut blob_shas: Vec<Option<String>> = vec![None; total];
+    let mut skipped = 0usize;
+    let existing = read_upload_checkpoint().filter(|cp| {
+        same_root(&cp.root, root) && cp.repo_full_name.eq_ignore_ascii_case(repo_full_name)
+    });
+    if let Some(cp) = existing {
+        for (i, job) in jobs.iter().enumerate() {
+            if let Some(sha) = cp.blobs.get(&job.path) {
+                blob_shas[i] = Some(sha.clone());
+                skipped += 1;
+            }
+        }
+    } else {
+        // 新上传先写好断点文件头；断点文件只保存在本机配置目录，不会写进用户的项目文件夹
+        let _ = write_upload_checkpoint_header(root, repo_full_name, "", branch_name);
+    }
+    let mut pending: Vec<usize> = (0..total).filter(|&i| blob_shas[i].is_none()).collect();
+    // 对比仓库里已有的文件：如果本地文件内容和仓库里完全一样（blob sha 相同），直接复用仓库里的 blob，不重复上传
+    let mut same_skipped = 0usize;
+    // 只有断点续传（已经上传过一部分文件）时才额外查一次仓库文件树，避免给首次上传多增加一次请求；
+    // 编辑仓库页的批量上传/替换会在上传前单独对比内容哈希并跳过没有变化的文件。
+    if !pending.is_empty() && skipped > 0 {
+        if let Ok(tree) = get_repo_tree_files(token, repo_full_name, branch_name) {
+            for &i in &pending {
+                let job = &jobs[i];
+                let Some(rf) = tree.get(&job.path.to_lowercase()) else {
+                    continue;
+                };
+                let same = match &job.source {
+                    BlobJobSource::File(path) => fs::read(path)
+                        .map(|bytes| git_blob_sha(&bytes) == rf.sha)
+                        .unwrap_or(false),
+                    BlobJobSource::Inline(data) => git_blob_sha(data) == rf.sha,
+                };
+                if same {
+                    blob_shas[i] = Some(rf.sha.clone());
+                    append_upload_checkpoint_blob(&job.path, &rf.sha);
+                    same_skipped += 1;
+                }
+            }
+            if same_skipped > 0 {
+                pending = (0..total).filter(|&i| blob_shas[i].is_none()).collect();
+            }
+        }
+    }
+    let pending_len = pending.len();
+    if same_skipped > 0 {
+        progress(format!(
+            "对比仓库已有文件：跳过 {} 个内容没有变化的文件，只需上传 {} 个…",
+            same_skipped, pending_len
+        ));
+    }
+    if skipped > 0 {
+        progress(format!(
+            "发现上次未完成的上传：跳过已上传的 {} 个文件，继续上传剩下的 {} 个…",
+            skipped, pending_len
+        ));
+    }
     let max_workers = max_workers.clamp(1, 8);
-    let worker_count = if total <= 3 {
+    let worker_count = if pending_len <= 3 {
         1
     } else {
-        total.min(max_workers)
+        pending_len.min(max_workers)
     };
     let next_idx = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let (result_tx, result_rx) = std::sync::mpsc::channel();
-    let mut blob_shas: Vec<Option<String>> = vec![None; total];
     let mut first_err: Option<String> = None;
-    let mut done = 0usize;
+    let mut done = skipped + same_skipped;
 
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let tx = result_tx.clone();
-            let jobs_ref = &jobs;
-            let next_ref = &next_idx;
-            let stop_ref = &stop;
-            let base_ref = base.as_str();
-            scope.spawn(move || loop {
-                if stop_ref.load(Ordering::Relaxed)
-                    || cancel.map_or(false, |c| c.load(Ordering::Relaxed))
-                {
-                    break;
-                }
-                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                if idx >= jobs_ref.len() {
-                    break;
-                }
-                let res = upload_blob_job(token, base_ref, repo_full_name, &jobs_ref[idx]);
-                let failed = res.is_err();
-                if tx.send((idx, res)).is_err() {
-                    break;
-                }
-                if failed {
-                    stop_ref.store(true, Ordering::Relaxed);
-                }
-            });
-        }
-        drop(result_tx);
-        while done < total {
-            match result_rx.recv() {
-                Ok((idx, res)) => {
-                    if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
-                        first_err = Some(CANCELLED_ERROR.to_string());
-                        stop.store(true, Ordering::Relaxed);
+    if pending_len > 0 {
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let tx = result_tx.clone();
+                let jobs_ref = &jobs;
+                let pending_ref = &pending;
+                let next_ref = &next_idx;
+                let stop_ref = &stop;
+                let base_ref = base.as_str();
+                scope.spawn(move || loop {
+                    if stop_ref.load(Ordering::Relaxed)
+                        || cancel.map_or(false, |c| c.load(Ordering::Relaxed))
+                    {
                         break;
                     }
-                    match res {
-                        Ok(sha) => {
+                    let pending_pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if pending_pos >= pending_ref.len() {
+                        break;
+                    }
+                    let idx = pending_ref[pending_pos];
+                    let res =
+                        upload_blob_job(token, base_ref, repo_full_name, &jobs_ref[idx], cancel);
+                    let failed = res.is_err();
+                    if tx.send((idx, res)).is_err() {
+                        break;
+                    }
+                    if failed {
+                        stop_ref.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            drop(result_tx);
+            while let Ok((idx, res)) = result_rx.recv() {
+                if cancel.map_or(false, |c| c.load(Ordering::Relaxed)) {
+                    if first_err.is_none() {
+                        first_err = Some(CANCELLED_ERROR.to_string());
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                match res {
+                    Ok(sha) => {
+                        if blob_shas[idx].is_none() {
                             done += 1;
+                            append_upload_checkpoint_blob(&jobs[idx].path, &sha);
                             blob_shas[idx] = Some(sha);
                             progress(format!(
                                 "正在上传文件（已完成 {}/{}）：{}",
                                 done, total, jobs[idx].path
                             ));
                         }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                            stop.store(true, Ordering::Relaxed);
-                            break;
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
                         }
+                        stop.store(true, Ordering::Relaxed);
                     }
                 }
-                Err(_) => break,
             }
-        }
-    });
+        });
+    }
 
     if let Some(e) = first_err {
         return Err(e);
@@ -979,9 +1523,9 @@ pub fn upload_project_files(
     progress("正在整理文件目录…".into());
     let tree_body = format!("{{\"tree\":[{}]}}", tree_entries.join(","));
     let tree_url = format!("{}/repos/{}/git/trees", base, repo_full_name);
-    let tree_res = api_request("POST", &tree_url, Some(token), Some(&tree_body))?;
+    let tree_res = api_request_retry("POST", &tree_url, Some(token), Some(&tree_body), cancel)?;
     if tree_res.status != 201 {
-        return Err(api_fail(tree_res.status, &tree_res.body, "创建文件目录"));
+        return Err(api_fail_result(&tree_res, "创建文件目录"));
     }
     let tree_sha = json_get_string(&tree_res.body, "sha")
         .ok_or_else(|| "创建文件目录后没拿到编号。".to_string())?;
@@ -997,13 +1541,10 @@ pub fn upload_project_files(
         json_str(&tree_sha)
     );
     let commit_url = format!("{}/repos/{}/git/commits", base, repo_full_name);
-    let commit_res = api_request("POST", &commit_url, Some(token), Some(&commit_body))?;
+    let commit_res =
+        api_request_retry("POST", &commit_url, Some(token), Some(&commit_body), cancel)?;
     if commit_res.status != 201 {
-        return Err(api_fail(
-            commit_res.status,
-            &commit_res.body,
-            "生成版本记录",
-        ));
+        return Err(api_fail_result(&commit_res, "生成版本记录"));
     }
     let commit_sha = json_get_string(&commit_res.body, "sha")
         .ok_or_else(|| "生成版本记录后没拿到编号。".to_string())?;
@@ -1013,17 +1554,18 @@ pub fn upload_project_files(
         return Err(CANCELLED_ERROR.into());
     }
     progress("正在完成发布…".into());
-    let branch = branch.trim();
-    let branch = if branch.is_empty() { "main" } else { branch };
+    let branch = branch_name;
     let ref_body = format!("{{\"sha\":{},\"force\":true}}", json_str(&commit_sha));
     let ref_url = format!(
         "{}/repos/{}/git/refs/heads/{}",
         base, repo_full_name, branch
     );
-    let ref_res = api_request("PATCH", &ref_url, Some(token), Some(&ref_body))?;
+    let ref_res = api_request_retry("PATCH", &ref_url, Some(token), Some(&ref_body), cancel)?;
     if ref_res.status != 200 {
-        return Err(api_fail(ref_res.status, &ref_res.body, "更新分支"));
+        return Err(api_fail_result(&ref_res, "更新分支"));
     }
+    // 整个仓库真正提交成功后，才删掉本机的断点记录
+    remove_upload_checkpoint();
     Ok(())
 }
 
@@ -1275,6 +1817,7 @@ pub fn get_repo_dir(
 pub const CANCELLED_ERROR: &str = "__GHPUB_CANCELLED__";
 
 /// 把 Git Trees 接口返回的 JSON 里所有文件（type=blob）路径解析出来
+#[allow(dead_code)]
 fn parse_tree_paths(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -1304,6 +1847,7 @@ fn parse_tree_paths(body: &str) -> Vec<String> {
 /// 读取仓库当前分支里全部文件的路径（统一转小写，用于上传前检查哪些文件会被覆盖）
 ///
 /// 只发一次请求（Git Trees API）；空仓库返回空集合。
+#[allow(dead_code)]
 pub fn list_repo_file_paths(
     token: &str,
     repo_full_name: &str,
@@ -1339,6 +1883,7 @@ pub fn list_repo_file_paths(
 pub struct RepoTreeFile {
     pub path: String,
     pub sha: String,
+    pub size: u64,
 }
 
 fn json_object_end(text: &str, start: usize) -> Option<usize> {
@@ -1410,7 +1955,8 @@ fn parse_tree_files(body: &str) -> Vec<RepoTreeFile> {
         if json_get_string(segment, "type").as_deref() == Some("blob") {
             if let Some(sha) = json_get_string(segment, "sha") {
                 if !sha.trim().is_empty() {
-                    out.push(RepoTreeFile { path, sha });
+                    let size = json_get_u64(segment, "size").unwrap_or(0);
+                    out.push(RepoTreeFile { path, sha, size });
                 }
             }
         }
@@ -1891,6 +2437,8 @@ pub fn delete_repo_file(
 
 #[derive(Clone, Debug)]
 pub struct ReleaseInfo {
+    /// GitHub 返回的 Release 编号
+    pub id: u64,
     pub html_url: String,
     /// GitHub 返回的附件上传地址模板（类似 https://uploads.github.com/.../assets{?name,label}）
     pub upload_url: String,
@@ -2283,6 +2831,7 @@ where
     let _ = fs::remove_file(dest);
 
     let mut cmd = hidden_command("curl.exe");
+    apply_curl_network(&mut cmd, Some(1800));
     cmd.arg("-sS")
         .arg("-L")
         .arg("--fail")
@@ -2290,10 +2839,6 @@ where
         .arg("2")
         .arg("--retry-delay")
         .arg("1")
-        .arg("--connect-timeout")
-        .arg("20")
-        .arg("--max-time")
-        .arg("1800")
         .arg("-H")
         .arg("User-Agent: GitHubPublisher")
         .arg("-o")
@@ -2346,14 +2891,8 @@ where
         let code = status.code().unwrap_or(-1);
         return Err(if code == 22 {
             "下载失败：GitHub 上的安装包可能已经被删除，或者当前无法访问。请稍后重试，或打开 Release 页面手动下载。".into()
-        } else if code == 28 {
-            "下载超时了，请检查网络后重试。".into()
-        } else if code == 6 || code == 7 {
-            "连不上下载服务器，请检查网络或代理设置后重试。".into()
-        } else if stderr.trim().is_empty() {
-            format!("下载更新失败（curl 错误码 {}）。", code)
         } else {
-            format!("下载更新失败：{}", stderr.trim())
+            curl_transport_error(code, stderr.trim(), "下载更新")
         });
     }
 
@@ -2395,13 +2934,29 @@ where
     Ok(())
 }
 
-/// 在已有仓库里创建一个正式 Release（draft=false，别人马上能看到）。
+/// 在已有仓库里创建一个正式 Release（draft=false，别人马上能看到）。单元测试用。
+#[cfg(test)]
 pub fn create_release(
     token: &str,
     repo_full_name: &str,
     tag: &str,
     title: &str,
     notes: &str,
+) -> Result<ReleaseInfo, String> {
+    create_release_with_options(token, repo_full_name, tag, title, notes, false, false, "")
+}
+
+/// 在已有仓库里创建 Release，可选择草稿/预发布、指定目标分支（留空 = 仓库默认分支）。
+/// 版本标签可以填一个新版本号，也可以填仓库里已经存在的标签。
+pub fn create_release_with_options(
+    token: &str,
+    repo_full_name: &str,
+    tag: &str,
+    title: &str,
+    notes: &str,
+    draft: bool,
+    prerelease: bool,
+    target_commitish: &str,
 ) -> Result<ReleaseInfo, String> {
     let tag = validate_release_tag(tag)?;
     let title = title.trim();
@@ -2410,13 +2965,22 @@ pub fn create_release(
     } else {
         title
     };
+    let target = target_commitish.trim();
+    let target_field = if target.is_empty() {
+        String::new()
+    } else {
+        format!(",\"target_commitish\":{}", json_str(target))
+    };
     let base = api_base();
     let url = format!("{}/repos/{}/releases", base, repo_full_name);
     let body = format!(
-        "{{\"tag_name\":{},\"name\":{},\"body\":{},\"draft\":false,\"prerelease\":false}}",
+        "{{\"tag_name\":{},\"name\":{},\"body\":{},\"draft\":{},\"prerelease\":{}{}}}",
         json_str(&tag),
         json_str(title),
-        json_str(notes.trim())
+        json_str(notes.trim()),
+        if draft { "true" } else { "false" },
+        if prerelease { "true" } else { "false" },
+        target_field,
     );
     let res = api_request("POST", &url, Some(token), Some(&body))?;
     if res.status != 201 {
@@ -2441,10 +3005,94 @@ pub fn create_release(
         .unwrap_or_else(|| format!("https://github.com/{}/releases/tag/{}", repo_full_name, tag));
     let upload_url = json_get_string(&res.body, "upload_url")
         .ok_or_else(|| "GitHub 没有返回安装包的上传地址，请稍后再试。".to_string())?;
+    let id = json_get_u64(&res.body, "id").unwrap_or(0);
     Ok(ReleaseInfo {
+        id,
         html_url,
         upload_url,
     })
+}
+
+/// 修改已有 Release 的标题、更新说明、草稿/预发布状态（不修改版本标签）。
+pub fn update_release(
+    token: &str,
+    repo_full_name: &str,
+    release_id: u64,
+    title: &str,
+    notes: &str,
+    draft: bool,
+    prerelease: bool,
+) -> Result<(), String> {
+    if release_id == 0 {
+        return Err("这个 Release 缺少编号，无法修改；请刷新列表后再试。".into());
+    }
+    let url = format!(
+        "{}/repos/{}/releases/{}",
+        api_base(),
+        repo_full_name,
+        release_id
+    );
+    let body = format!(
+        "{{\"name\":{},\"body\":{},\"draft\":{},\"prerelease\":{}}}",
+        json_str(title.trim()),
+        json_str(notes.trim()),
+        if draft { "true" } else { "false" },
+        if prerelease { "true" } else { "false" }
+    );
+    let res = api_request("PATCH", &url, Some(token), Some(&body))?;
+    if res.status != 200 {
+        if res.status == 404 {
+            return Err("找不到这个 Release，可能已经在 GitHub 网页上被删掉了；请刷新列表。"
+                .to_string());
+        }
+        return Err(api_fail(res.status, &res.body, "修改 Release"));
+    }
+    Ok(())
+}
+
+/// 删除已有 Release；`delete_tag` 为 true 时同时删除对应的 Git 标签。
+pub fn delete_release(
+    token: &str,
+    repo_full_name: &str,
+    release_id: u64,
+    tag_name: &str,
+    delete_tag: bool,
+) -> Result<(), String> {
+    if release_id == 0 {
+        return Err("这个 Release 缺少编号，无法删除；请刷新列表后再试。".into());
+    }
+    let url = format!(
+        "{}/repos/{}/releases/{}",
+        api_base(),
+        repo_full_name,
+        release_id
+    );
+    let res = api_request("DELETE", &url, Some(token), None)?;
+    if res.status != 204 {
+        if res.status == 404 {
+            return Err("找不到这个 Release，可能已经在 GitHub 网页上被删掉了；请刷新列表。"
+                .to_string());
+        }
+        return Err(api_fail(res.status, &res.body, "删除 Release"));
+    }
+    if delete_tag && !tag_name.trim().is_empty() {
+        let tag_url = format!(
+            "{}/repos/{}/git/refs/tags/{}",
+            api_base(),
+            repo_full_name,
+            url_encode_component(tag_name.trim())
+        );
+        let tag_res = api_request("DELETE", &tag_url, Some(token), None)?;
+        // 404 / 422 表示标签本来就不存在，可以忽略；其他错误要告诉用户 Release 已删除但标签没删掉
+        if tag_res.status != 204 && tag_res.status != 404 && tag_res.status != 422 {
+            return Err(format!(
+                "Release 已经删除了，但对应的 Git 标签「{}」没能删除：{}",
+                tag_name.trim(),
+                api_fail(tag_res.status, &tag_res.body, "删除 Git 标签")
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn url_encode_component(s: &str) -> String {
@@ -2504,9 +3152,8 @@ where
     let hdr_path = temp_path("resphead");
 
     let mut cmd = hidden_command("curl.exe");
+    apply_curl_network(&mut cmd, Some(1800));
     cmd.arg("-sS")
-        .arg("--max-time")
-        .arg("1800")
         .arg("-X")
         .arg("POST")
         .arg("-H")
@@ -2622,15 +3269,11 @@ where
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         cleanup();
         let code = output.status.code().unwrap_or(-1);
-        return Err(if code == 28 {
-            format!("上传安装包「{}」超时了，请检查网络后重试。", file_name)
-        } else if code == 6 || code == 7 {
-            "连不上 GitHub，请检查网络或代理设置后重试。".to_string()
-        } else if stderr.is_empty() {
-            format!("上传安装包「{}」失败（curl 错误码 {}）。", file_name, code)
-        } else {
-            format!("上传安装包「{}」失败：{}", file_name, stderr)
-        });
+        return Err(curl_transport_error(
+            code,
+            &stderr,
+            &format!("上传安装包「{}」", file_name),
+        ));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -2694,19 +3337,52 @@ pub struct ReleaseDuplicateMatch {
 pub struct ReleaseDuplicateReport {
     pub releases_checked: usize,
     pub matches: Vec<ReleaseDuplicateMatch>,
+    /// 与「上次 Release」逐个附件对比的说明（文件名、大小、SHA-256 是否变化）
+    pub latest_lines: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
-struct ReleaseAssetInfo {
-    name: String,
-    size: u64,
-    digest: Option<String>,
+pub struct ReleaseAssetInfo {
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+    pub digest: Option<String>,
+    pub browser_download_url: String,
 }
 
 #[derive(Clone, Debug)]
-struct ReleaseRecord {
-    tag_name: String,
-    assets: Vec<ReleaseAssetInfo>,
+pub struct ReleaseRecord {
+    pub id: u64,
+    pub tag_name: String,
+    pub title: String,
+    pub body: String,
+    pub html_url: String,
+    /// 上传附件的地址模板（GitHub 返回的 upload_url）
+    pub upload_url: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub created_at: String,
+    pub assets: Vec<ReleaseAssetInfo>,
+}
+
+fn parse_release_assets(arr: &str) -> Vec<ReleaseAssetInfo> {
+    let mut assets = Vec::new();
+    for a in top_level_json_objects(arr) {
+        let Some(name) = json_get_string(a, "name") else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        assets.push(ReleaseAssetInfo {
+            id: json_get_u64(a, "id").unwrap_or(0),
+            name,
+            size: json_get_u64(a, "size").unwrap_or(0),
+            digest: json_get_string(a, "digest").filter(|d| !d.trim().is_empty()),
+            browser_download_url: json_get_string(a, "browser_download_url").unwrap_or_default(),
+        });
+    }
+    assets
 }
 
 /// 取出 JSON 对象里某个数组字段的内容（不包含外面的方括号），只处理一层数组边界。
@@ -2760,25 +3436,136 @@ fn parse_release_records(body: &str) -> Vec<ReleaseRecord> {
         if tag_name.is_empty() {
             continue;
         }
-        let mut assets = Vec::new();
-        if let Some(arr) = json_array_slice_after_key(obj, "assets") {
-            for a in top_level_json_objects(arr) {
-                let Some(name) = json_get_string(a, "name") else {
-                    continue;
-                };
-                if name.trim().is_empty() {
-                    continue;
-                }
-                assets.push(ReleaseAssetInfo {
-                    name,
-                    size: json_get_u64(a, "size").unwrap_or(0),
-                    digest: json_get_string(a, "digest").filter(|d| !d.trim().is_empty()),
-                });
-            }
-        }
-        out.push(ReleaseRecord { tag_name, assets });
+        let assets = json_array_slice_after_key(obj, "assets")
+            .map(parse_release_assets)
+            .unwrap_or_default();
+        let title = json_get_string(obj, "name")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| tag_name.clone());
+        let created_at = json_get_string(obj, "published_at")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| json_get_string(obj, "created_at"))
+            .unwrap_or_default();
+        out.push(ReleaseRecord {
+            id: json_get_u64(obj, "id").unwrap_or(0),
+            tag_name,
+            title,
+            body: json_get_string(obj, "body").unwrap_or_default(),
+            html_url: json_get_string(obj, "html_url").unwrap_or_default(),
+            upload_url: json_get_string(obj, "upload_url").unwrap_or_default(),
+            draft: json_get_bool(obj, "draft").unwrap_or(false),
+            prerelease: json_get_bool(obj, "prerelease").unwrap_or(false),
+            created_at,
+            assets,
+        });
     }
     out
+}
+
+/// 读取仓库里已有的 Release 列表（最新发布的在最前面，每个最多带附件信息）。
+pub fn list_releases(
+    token: &str,
+    repo_full_name: &str,
+) -> Result<Vec<ReleaseRecord>, String> {
+    list_release_records(token, repo_full_name)
+}
+
+/// 读取某个 Release 当前的全部附件（用于上传完成后的附件校验）。
+pub fn list_release_assets(
+    token: &str,
+    repo_full_name: &str,
+    release_id: u64,
+) -> Result<Vec<ReleaseAssetInfo>, String> {
+    if release_id == 0 {
+        return Err("这个 Release 缺少编号，无法校验附件；请刷新列表后再试。".into());
+    }
+    let url = format!(
+        "{}/repos/{}/releases/{}/assets?per_page=100",
+        api_base(),
+        repo_full_name,
+        release_id
+    );
+    let res = api_request("GET", &url, Some(token), None)?;
+    if res.status == 404 {
+        return Err("找不到这个 Release，可能已经被删除了。".into());
+    }
+    if res.status != 200 {
+        return Err(api_fail_result(&res, "读取 Release 附件"));
+    }
+    Ok(parse_release_assets(&res.body))
+}
+
+/// 删除 Release 里的某个附件（编辑已有 Release 时删除旧附件或替换同名附件用）。
+pub fn delete_release_asset(
+    token: &str,
+    repo_full_name: &str,
+    asset_id: u64,
+) -> Result<(), String> {
+    if asset_id == 0 {
+        return Err("这个附件缺少编号，无法删除；请刷新 Release 列表后再试。".into());
+    }
+    let url = format!(
+        "{}/repos/{}/releases/assets/{}",
+        api_base(),
+        repo_full_name,
+        asset_id
+    );
+    let res = api_request("DELETE", &url, Some(token), None)?;
+    if res.status != 204 {
+        if res.status == 404 {
+            return Err("找不到这个附件，可能已经被删除了；请刷新 Release 列表后再试。".into());
+        }
+        return Err(api_fail_result(&res, "删除 Release 附件"));
+    }
+    Ok(())
+}
+
+/// 读取仓库的分支列表（用于发布 Release 时选择目标分支）。
+pub fn list_repo_branches(token: &str, repo_full_name: &str) -> Result<Vec<String>, String> {
+    let url = format!(
+        "{}/repos/{}/branches?per_page=100",
+        api_base(),
+        repo_full_name
+    );
+    let res = api_request("GET", &url, Some(token), None)?;
+    if res.status == 404 {
+        return Err("找不到这个仓库，请检查仓库名有没有写错。".into());
+    }
+    if res.status != 200 {
+        return Err(api_fail_result(&res, "读取分支列表"));
+    }
+    let mut out = Vec::new();
+    for obj in top_level_json_objects(&res.body) {
+        if let Some(name) = json_get_string(obj, "name") {
+            let name = name.trim().to_string();
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 读取仓库的标签列表（用于发布 Release 时选择已有标签）。
+pub fn list_repo_tags(token: &str, repo_full_name: &str) -> Result<Vec<String>, String> {
+    let url = format!("{}/repos/{}/tags?per_page=100", api_base(), repo_full_name);
+    let res = api_request("GET", &url, Some(token), None)?;
+    if res.status == 404 {
+        return Err("找不到这个仓库，请检查仓库名有没有写错。".into());
+    }
+    if res.status != 200 {
+        return Err(api_fail_result(&res, "读取标签列表"));
+    }
+    let mut out = Vec::new();
+    for obj in top_level_json_objects(&res.body) {
+        if let Some(name) = json_get_string(obj, "name") {
+            let name = name.trim().to_string();
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 读取仓库里已有的 Release 和其中的附件（最多读最近 500 个 Release，通常一页就够）。
@@ -2799,7 +3586,7 @@ fn list_release_records(token: &str, repo_full_name: &str) -> Result<Vec<Release
             ));
         }
         if res.status != 200 {
-            return Err(api_fail(res.status, &res.body, "读取 Release 已上传文件"));
+            return Err(api_fail(res.status, &res.body, "读取 Release 列表"));
         }
         let count = top_level_json_objects(&res.body).len();
         all.extend(parse_release_records(&res.body));
@@ -2973,6 +3760,11 @@ fn sha256_bytes_hex(data: &[u8]) -> String {
     s
 }
 
+/// 计算本地文件的 SHA-256 十六进制摘要（供界面在发布后核对附件用）。
+pub fn release_local_file_sha256(path: &std::path::Path, display: &str) -> Result<String, String> {
+    sha256_file_hex(path, display)
+}
+
 fn sha256_file_hex(path: &std::path::Path, display: &str) -> Result<String, String> {
     use std::io::Read;
     let mut f = fs::File::open(path).map_err(|e| format!("读不到附件「{}」：{}", display, e))?;
@@ -2999,6 +3791,21 @@ fn sha256_file_hex(path: &std::path::Path, display: &str) -> Result<String, Stri
 /// - 优先用 GitHub 返回的 sha256 摘要判断内容是否完全相同；
 /// - 老接口没有摘要时，用「同名 + 同大小」判断；
 /// - 同名但内容不同也会提示，因为同一个 Release 不允许重复上传同名附件。
+fn format_asset_size(n: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if n >= GB {
+        format!("{:.2} GB", n as f64 / GB as f64)
+    } else if n >= MB {
+        format!("{:.2} MB", n as f64 / MB as f64)
+    } else if n >= KB {
+        format!("{:.1} KB", n as f64 / KB as f64)
+    } else {
+        format!("{} 字节", n)
+    }
+}
+
 pub fn check_release_duplicates(
     token: &str,
     repo_full_name: &str,
@@ -3014,12 +3821,6 @@ pub fn check_release_duplicates(
                 .is_some()
         })
     });
-    if releases.iter().all(|r| r.assets.is_empty()) {
-        return Ok(ReleaseDuplicateReport {
-            releases_checked,
-            matches: Vec::new(),
-        });
-    }
 
     struct LocalAsset {
         label: String,
@@ -3090,9 +3891,84 @@ pub fn check_release_duplicates(
             }
         }
     }
+
+    // 和「上次 Release」（最新发布的那个）逐个附件对比文件名、大小、SHA-256
+    let mut latest_lines = Vec::new();
+    if let Some(latest) = releases.first() {
+        latest_lines.push(format!(
+            "上次 Release：{}（{}）",
+            latest.tag_name, latest.title
+        ));
+        if latest.assets.is_empty() {
+            latest_lines.push("上次 Release 没有上传附件，本次勾选的都是新增附件。".to_string());
+        }
+        for local in &locals {
+            let local_sha = local.sha256.as_deref();
+            let same_name = latest
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&local.name));
+            if let Some(asset) = same_name {
+                let size_note = if asset.size == local.size {
+                    format!("大小相同（{}）", format_asset_size(local.size))
+                } else {
+                    format!(
+                        "大小不同（上次 {} → 本次 {}）",
+                        format_asset_size(asset.size),
+                        format_asset_size(local.size)
+                    )
+                };
+                let sha_note = match (
+                    asset.digest.as_deref().and_then(normalize_sha256_digest),
+                    local_sha,
+                ) {
+                    (Some(ad), Some(ld)) => {
+                        if ad.eq_ignore_ascii_case(ld) {
+                            "SHA-256 相同".to_string()
+                        } else {
+                            "SHA-256 不同".to_string()
+                        }
+                    }
+                    _ => "GitHub 没有返回旧附件的 SHA-256，无法比较哈希".to_string(),
+                };
+                latest_lines.push(format!(
+                    "• {}：和上次同名附件「{}」相比，{}，{}",
+                    local.label, asset.name, size_note, sha_note
+                ));
+            } else if let Some(asset) = local_sha.and_then(|ld| {
+                latest.assets.iter().find(|a| {
+                    a.digest
+                        .as_deref()
+                        .and_then(normalize_sha256_digest)
+                        .map(|ad| ad.eq_ignore_ascii_case(ld))
+                        .unwrap_or(false)
+                })
+            }) {
+                latest_lines.push(format!(
+                    "• {}：本次是新增附件（{}），和上次的「{}」内容完全相同（SHA-256 相同），只是文件名不同",
+                    local.label,
+                    format_asset_size(local.size),
+                    asset.name
+                ));
+            } else {
+                latest_lines.push(format!(
+                    "• {}：本次是新增附件（{}，{}）",
+                    local.label,
+                    format_asset_size(local.size),
+                    local_sha
+                        .map(|s| format!("SHA-256 {}", &s[..s.len().min(12)]))
+                        .unwrap_or_else(|| "未计算 SHA-256".to_string())
+                ));
+            }
+        }
+    } else {
+        latest_lines.push("上次 Release：这个仓库还没有发布过 Release，这是第一次发布。".into());
+    }
+
     Ok(ReleaseDuplicateReport {
         releases_checked,
         matches,
+        latest_lines,
     })
 }
 
@@ -3141,11 +4017,12 @@ mod tests {
             git_blob_sha(b"hello\n"),
             "ce013625030ba8dba906f756967f9e9ca394464a"
         );
-        let body = r#"{"sha":"root","tree":[{"path":"src/main.rs","mode":"100644","type":"blob","sha":"aaa"},{"path":"src","mode":"040000","type":"tree","sha":"bbb"}],"truncated":false}"#;
+        let body = r#"{"sha":"root","tree":[{"path":"src/main.rs","mode":"100644","type":"blob","sha":"aaa","size":4567},{"path":"src","mode":"040000","type":"tree","sha":"bbb"}],"truncated":false}"#;
         let files = parse_tree_files(body);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "src/main.rs");
         assert_eq!(files[0].sha, "aaa");
+        assert_eq!(files[0].size, 4567);
     }
 
     #[test]
@@ -3153,7 +4030,16 @@ mod tests {
         assert_eq!(parse_github_time("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_github_time("2000-01-01T00:00:00Z"), Some(946684800));
         assert_eq!(parse_github_time("2026-12-28T10:00:00Z"), Some(1798452000));
+        assert_eq!(
+            parse_github_time("2026-12-28 10:00:00 UTC"),
+            Some(1798452000)
+        );
         assert_eq!(parse_github_time("not a date"), None);
+        let headers = "X-OAuth-Scopes: repo, user:email\r\nGitHub-Authentication-Token-Expiration: 2026-12-28 10:00:00 UTC\r\n";
+        assert_eq!(
+            parse_header_value(headers, "github-authentication-token-expiration"),
+            Some("2026-12-28 10:00:00 UTC".to_string())
+        );
         let obj = r#"{"sha":"c1","commit":{"author":{"date":"2026-12-28T10:00:00Z"},"committer":{"date":"2026-12-28T10:05:00Z"}}}"#;
         let after_commit = &obj[obj.find("\"commit\"").unwrap()..];
         let after_committer = &after_commit[after_commit.find("\"committer\"").unwrap()..];
@@ -3161,6 +4047,48 @@ mod tests {
             parse_github_time(&json_get_string(after_committer, "date").unwrap()),
             Some(1798452300)
         );
+    }
+
+    #[test]
+    fn retry_policy_and_messages() {
+        let res_500 = ApiResult {
+            status: 500,
+            body: String::new(),
+            scopes: None,
+            token_expires_at: None,
+            retry_after: None,
+            rate_limit_remaining: None,
+            rate_limit_reset: None,
+        };
+        assert_eq!(retry_wait_secs(&res_500, 0), Some(1));
+        assert!(api_fail_result(&res_500, "上传文件").contains("服务器暂时出错"));
+
+        let res_429 = ApiResult {
+            status: 429,
+            body: "{\"message\":\"secondary rate limit\"}".into(),
+            scopes: None,
+            token_expires_at: None,
+            retry_after: Some(5),
+            rate_limit_remaining: None,
+            rate_limit_reset: None,
+        };
+        assert_eq!(retry_wait_secs(&res_429, 0), Some(5));
+        assert!(api_fail_result(&res_429, "上传文件").contains("5 秒"));
+
+        let res_primary = ApiResult {
+            status: 403,
+            body: "{\"message\":\"API rate limit exceeded\"}".into(),
+            scopes: None,
+            token_expires_at: None,
+            retry_after: None,
+            rate_limit_remaining: Some(0),
+            rate_limit_reset: Some(now_unix_secs() + 600),
+        };
+        // 等待 Reset 太久时不在后台死等，而是返回明确提示
+        assert_eq!(retry_wait_secs(&res_primary, 0), None);
+        let msg = api_fail_result(&res_primary, "上传文件");
+        assert!(msg.contains("5000"), "{}", msg);
+        assert!(msg.contains("进度会保留"), "{}", msg);
     }
 
     #[test]
@@ -3665,7 +4593,11 @@ mod tests {
         ] "#;
         let records = parse_release_records(body);
         assert_eq!(records.len(), 2);
+        assert_eq!(records[0].id, 1);
         assert_eq!(records[0].tag_name, "v1.0.0");
+        assert_eq!(records[0].title, "App v1.0.0");
+        assert!(!records[0].draft);
+        assert!(!records[0].prerelease);
         assert_eq!(records[0].assets.len(), 2);
         assert_eq!(records[0].assets[0].name, "app.exe");
         assert_eq!(records[0].assets[0].size, 123);
@@ -3793,5 +4725,177 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         std::env::remove_var("GHPUB_GITHUB_API");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn release_manage_create_update_delete_against_mock_server() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            let mut lines = Vec::new();
+            for i in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (head, body) = read_http(&mut stream);
+                let first = head.lines().next().unwrap_or("").to_string();
+                lines.push(first.clone());
+                bodies.push(body);
+                let resp = match i {
+                    0 => format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        r#"{"id":5,"html_url":"https://github.com/me/demo/releases/tag/v1.0.0","upload_url":"http://127.0.0.1/upload{?name,label}"}"#.len(),
+                        r#"{"id":5,"html_url":"https://github.com/me/demo/releases/tag/v1.0.0","upload_url":"http://127.0.0.1/upload{?name,label}"}"#
+                    ),
+                    1 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+                    2 => "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    _ => "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            (lines, bodies)
+        });
+
+        std::env::set_var("GHPUB_GITHUB_API", format!("http://127.0.0.1:{}", port));
+        let info = create_release_with_options(
+            "ghp_test",
+            "me/demo",
+            "v1.0.0",
+            "Demo v1.0.0",
+            "更新说明",
+            true,
+            true,
+            "dev",
+        )
+        .unwrap();
+        assert_eq!(info.id, 5);
+        assert!(info.html_url.contains("v1.0.0"));
+        update_release("ghp_test", "me/demo", 5, "新标题", "新说明", false, true).unwrap();
+        delete_release("ghp_test", "me/demo", 5, "v1.0.0", true).unwrap();
+        std::env::remove_var("GHPUB_GITHUB_API");
+        let (lines, bodies) = server.join().unwrap();
+        assert!(lines[0].starts_with("POST /repos/me/demo/releases "));
+        assert!(bodies[0].contains("\"draft\":true"));
+        assert!(bodies[0].contains("\"prerelease\":true"));
+        assert!(bodies[0].contains("\"target_commitish\":\"dev\""));
+        assert!(lines[1].starts_with("PATCH /repos/me/demo/releases/5 "));
+        assert!(bodies[1].contains("\"draft\":false"));
+        assert!(lines[2].starts_with("DELETE /repos/me/demo/releases/5 "));
+        assert!(lines[3].starts_with("DELETE /repos/me/demo/git/refs/tags/v1.0.0 "));
+    }
+
+    #[test]
+    fn repo_settings_update_and_delete_against_mock_server() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            let mut lines = Vec::new();
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (head, body) = read_http(&mut stream);
+                let first = head.lines().next().unwrap_or("").to_string();
+                lines.push(first.clone());
+                bodies.push(body);
+                let resp = if i == 0 {
+                    let json = r#"{"full_name":"me/new-name","html_url":"https://github.com/me/new-name","description":"新的简介","private":true}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    )
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            (lines, bodies)
+        });
+
+        std::env::set_var("GHPUB_GITHUB_API", format!("http://127.0.0.1:{}", port));
+        let res = update_repo_settings("ghp_test", "me/old-name", "new-name", "新的简介", true)
+            .unwrap();
+        assert_eq!(res.full_name, "me/new-name");
+        assert_eq!(res.description, "新的简介");
+        assert!(res.private);
+        delete_repo("ghp_test", "me/new-name").unwrap();
+        std::env::remove_var("GHPUB_GITHUB_API");
+        let (lines, bodies) = server.join().unwrap();
+        assert!(lines[0].starts_with("PATCH /repos/me/old-name "));
+        assert!(bodies[0].contains("\"name\":\"new-name\""));
+        assert!(bodies[0].contains("\"description\":\"新的简介\""));
+        assert!(bodies[0].contains("\"private\":true"));
+        assert!(lines[1].starts_with("DELETE /repos/me/new-name "));
+    }
+
+    #[test]
+    fn branch_tag_and_release_asset_apis_against_mock_server() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for i in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (head, _) = read_http(&mut stream);
+                let first = head.lines().next().unwrap_or("").to_string();
+                lines.push(first.clone());
+                let (status, body) = match i {
+                    0 => (
+                        "200 OK",
+                        r#"[{"name":"main"},{"name":"dev"}]"#.to_string(),
+                    ),
+                    1 => (
+                        "200 OK",
+                        r#"[{"name":"v1.0.0"},{"name":"v1.1.0"}]"#.to_string(),
+                    ),
+                    2 => (
+                        "200 OK",
+                        r#"[{"id":77,"name":"demo.exe","size":123,"digest":"sha256:abc","browser_download_url":"https://example.com/demo.exe"}]"#.to_string(),
+                    ),
+                    _ => ("204 No Content", String::new()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            lines
+        });
+        std::env::set_var("GHPUB_GITHUB_API", format!("http://127.0.0.1:{}", port));
+        let branches = list_repo_branches("ghp_test", "me/demo").unwrap();
+        assert_eq!(branches, vec!["main".to_string(), "dev".to_string()]);
+        let tags = list_repo_tags("ghp_test", "me/demo").unwrap();
+        assert_eq!(tags, vec!["v1.0.0".to_string(), "v1.1.0".to_string()]);
+        let assets = list_release_assets("ghp_test", "me/demo", 7).unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].id, 77);
+        assert_eq!(assets[0].name, "demo.exe");
+        assert_eq!(assets[0].size, 123);
+        assert_eq!(assets[0].digest.as_deref(), Some("sha256:abc"));
+        assert_eq!(assets[0].browser_download_url, "https://example.com/demo.exe");
+        delete_release_asset("ghp_test", "me/demo", 77).unwrap();
+        std::env::remove_var("GHPUB_GITHUB_API");
+        let lines = server.join().unwrap();
+        assert!(lines[0].starts_with("GET /repos/me/demo/branches?per_page=100 "));
+        assert!(lines[1].starts_with("GET /repos/me/demo/tags?per_page=100 "));
+        assert!(lines[2].starts_with("GET /repos/me/demo/releases/7/assets?per_page=100 "));
+        assert!(lines[3].starts_with("DELETE /repos/me/demo/releases/assets/77 "));
     }
 }

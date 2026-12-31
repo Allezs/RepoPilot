@@ -165,7 +165,7 @@ fn format_bytes_short(bytes: u64) -> String {
 }
 
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [1040.0, 800.0];
-const MIN_WINDOW_SIZE: [f32; 2] = [860.0, 640.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [860.0, 720.0];
 const MAX_RESTORED_WINDOW_SIZE: [f32; 2] = [10000.0, 10000.0];
 
 /// 读取上次关闭时保存的窗口大小；没有记录或数值明显异常时回退到默认大小
@@ -367,9 +367,82 @@ enum HeaderAction {
 /// 后台发布线程发回主界面的消息
 enum PublishMsg {
     Progress(String),
-    Done(Result<(String, String), String>),
+    /// Done(结果)：Ok((地址1, 地址2, 发布后附件校验结果或第 4 步跳过未变化文件数量说明))
+    Done(Result<(String, String, Vec<String>), String>),
+    /// 第 4 步上传文件失败：记录失败文件、已完成数和总文件数，供显示失败清单和「只重试失败文件」
+    UploadFailed {
+        message: String,
+        failed_file: Option<String>,
+        remaining_files: Vec<String>,
+        done: usize,
+        total: usize,
+    },
     /// 用户点了取消
     Cancelled(String),
+}
+
+/// 仓库设置（重命名 / 改简介 / 改公开私有 / 删除仓库）后台线程的结果
+enum RepoManageOutcome {
+    Saved {
+        old_full: String,
+        new_full: String,
+        html_url: String,
+        description: String,
+        private: bool,
+    },
+    Deleted {
+        full_name: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreflightLevel {
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct PreflightItem {
+    level: PreflightLevel,
+    text: String,
+}
+
+/// 上传前的本地预检结果
+#[derive(Clone, Debug, Default)]
+struct UploadPreflight {
+    total_files: usize,
+    total_bytes: u64,
+    errors: Vec<String>,
+    warnings: Vec<String>,
+    items: Vec<PreflightItem>,
+}
+
+impl UploadPreflight {
+    fn ok(&mut self, text: impl Into<String>) {
+        self.items.push(PreflightItem {
+            level: PreflightLevel::Ok,
+            text: text.into(),
+        });
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.warnings.push(text.clone());
+        self.items.push(PreflightItem {
+            level: PreflightLevel::Warn,
+            text,
+        });
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.errors.push(text.clone());
+        self.items.push(PreflightItem {
+            level: PreflightLevel::Error,
+            text,
+        });
+    }
 }
 
 /// 自动更新检查 / 下载线程发回主界面的消息
@@ -382,10 +455,17 @@ enum UpdateMsg {
 /// 编辑仓库文件时后台线程发回主界面的消息
 enum EditMsg {
     Dir(Result<Vec<github::RepoEntry>, String>),
+    /// 递归搜索用的仓库全部文件列表（key = 完整仓库名|分支，用来忽略旧仓库的迟到结果）
+    Tree {
+        key: String,
+        result: Result<Vec<github::RepoTreeFile>, String>,
+    },
     File(Result<(String, github::RepoFileContent), String>),
     Saved(Result<(), String>),
     Uploaded(Result<String, String>),
     Deleted(Result<String, String>),
+    /// 删除前导出的操作记录文件路径
+    DeleteLog(PathBuf),
     FolderCreated(Result<String, String>),
     /// 多文件上传/删除的当前进度文字
     Progress(String),
@@ -412,6 +492,223 @@ enum EditMsg {
         folder: Option<String>,
         single_file: Option<String>,
     },
+    /// 保存文件前发现远端文件已经变了（与打开时拿到的 sha 不一致）
+    SaveConflict {
+        path: String,
+        remote_sha: Option<String>,
+    },
+    /// 读取到某个仓库文件的最后提交时间
+    Mtime {
+        key: String,
+        secs: Option<i64>,
+        generation: u64,
+    },
+}
+
+#[derive(Clone)]
+struct EditSaveConflict {
+    path: String,
+    remote_sha: Option<String>,
+}
+
+/// 后台真正把文件内容提交到 GitHub（保存前检查和冲突覆盖共用）。
+fn self_put_edit_file_worker(
+    tx: &Sender<EditMsg>,
+    ctx2: &egui::Context,
+    token: &str,
+    full: &str,
+    path: &str,
+    branch: &str,
+    content: &[u8],
+    sha: Option<&str>,
+    msg: &str,
+) {
+    let res = github::put_repo_file(token, full, path, branch, content, sha, msg);
+    let _ = tx.send(EditMsg::Saved(res));
+    ctx2.request_repaint();
+}
+
+/// 仓库文件列表的类型筛选分组：0 全部、1 代码、2 文档文本、3 图片、4 压缩包/程序、5 其他
+fn repo_file_type_group(name: &str) -> usize {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "c" | "cpp" | "h"
+        | "hpp" | "cs" | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "htm" | "css"
+        | "scss" | "sql" | "sh" | "bat" | "cmd" | "ps1" | "lua" | "rb" | "php" | "kt"
+        | "swift" | "vue" => 1,
+        "md" | "markdown" | "txt" | "pdf" | "doc" | "docx" | "rtf" | "csv" | "log" | "ini"
+        | "cfg" | "conf" => 2,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tif" | "tiff"
+        | "avif" => 3,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "exe" | "msi" | "apk" | "deb"
+        | "dmg" | "bin" | "iso" | "jar" => 4,
+        _ => 5,
+    }
+}
+
+fn repo_entry_matches_filter(name: &str, is_dir: bool, query: &str, type_filter: usize) -> bool {
+    let q = query.trim().to_lowercase();
+    if !q.is_empty() && !name.to_lowercase().contains(&q) {
+        return false;
+    }
+    if type_filter == 0 {
+        return true;
+    }
+    if is_dir {
+        return false;
+    }
+    repo_file_type_group(name) == type_filter
+}
+
+/// 递归搜索时按完整路径（包含所在文件夹）匹配，类型筛选只看文件名后缀
+fn repo_tree_file_matches_filter(path: &str, query: &str, type_filter: usize) -> bool {
+    let q = query.trim().to_lowercase();
+    if !q.is_empty() && !path.to_lowercase().contains(&q) {
+        return false;
+    }
+    if type_filter == 0 {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    repo_file_type_group(name) == type_filter
+}
+
+/// 按行计算旧版本（仓库）到新版本（本地）的文本差异。
+/// 返回 (差异行, 新增行数, 删除行数, 是否因为太大被截断)。
+fn compute_line_diff(old: &str, new: &str) -> (Vec<DiffLine>, usize, usize, bool) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let m = old_lines.len();
+    let n = new_lines.len();
+    // 行数太多时不做 O(m*n) 的 LCS，避免界面卡顿
+    if m.saturating_mul(n) > 1_500_000 || m > 2500 || n > 2500 {
+        let removed = m;
+        let added = n;
+        let mut lines = Vec::new();
+        let mut truncated = false;
+        for l in old_lines.iter().take(150) {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Remove,
+                text: format!("- {}", l),
+            });
+        }
+        if m > 150 {
+            truncated = true;
+        }
+        for l in new_lines.iter().take(150) {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Add,
+                text: format!("+ {}", l),
+            });
+        }
+        if n > 150 {
+            truncated = true;
+        }
+        return (lines, added, removed, truncated);
+    }
+    let width = n + 1;
+    let mut dp = vec![0u32; (m + 1) * width];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * width + j] = if old_lines[i] == new_lines[j] {
+                dp[(i + 1) * width + j + 1] + 1
+            } else {
+                dp[(i + 1) * width + j].max(dp[i * width + j + 1])
+            };
+        }
+    }
+    let mut lines: Vec<DiffLine> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut truncated = false;
+    let limit = 1200usize;
+    while i < m && j < n {
+        if old_lines[i] == new_lines[j] {
+            if lines.len() < limit {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Same,
+                    text: format!("  {}", old_lines[i]),
+                });
+            } else {
+                truncated = true;
+            }
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * width + j] >= dp[i * width + j + 1] {
+            removed += 1;
+            if lines.len() < limit {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Remove,
+                    text: format!("- {}", old_lines[i]),
+                });
+            } else {
+                truncated = true;
+            }
+            i += 1;
+        } else {
+            added += 1;
+            if lines.len() < limit {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Add,
+                    text: format!("+ {}", new_lines[j]),
+                });
+            } else {
+                truncated = true;
+            }
+            j += 1;
+        }
+    }
+    while i < m {
+        removed += 1;
+        if lines.len() < limit {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Remove,
+                text: format!("- {}", old_lines[i]),
+            });
+        } else {
+            truncated = true;
+        }
+        i += 1;
+    }
+    while j < n {
+        added += 1;
+        if lines.len() < limit {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Add,
+                text: format!("+ {}", new_lines[j]),
+            });
+        } else {
+            truncated = true;
+        }
+        j += 1;
+    }
+    (lines, added, removed, truncated)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffLineKind {
+    Same,
+    Add,
+    Remove,
+}
+
+#[derive(Clone)]
+struct DiffLine {
+    kind: DiffLineKind,
+    text: String,
+}
+
+struct DiffResult {
+    title: String,
+    lines: Vec<DiffLine>,
+    added: usize,
+    removed: usize,
+    note: Option<String>,
 }
 
 /// 一个待上传到 GitHub 的文件
@@ -432,6 +729,8 @@ struct OverwriteCheckResult {
     tasks: Vec<UploadTask>,
     folder_name: Option<String>,
     overwrites: Vec<String>,
+    /// 内容与仓库完全一致、已经自动跳过上传的文件数量
+    unchanged: usize,
 }
 
 /// 等待用户确认是否覆盖的同名文件清单
@@ -440,6 +739,7 @@ struct PendingEditUpload {
     tasks: Vec<UploadTask>,
     folder_name: Option<String>,
     overwrites: Vec<String>,
+    unchanged: usize,
 }
 
 /// 一个本地比仓库里更新的文件
@@ -633,6 +933,8 @@ struct App {
     github_user: Option<String>,
     /// 登录令牌的权限（GitHub 返回的 X-OAuth-Scopes）
     github_scopes: Option<String>,
+    /// 当前令牌的过期时间（GitHub 返回的响应头，UTC Unix 秒数）
+    token_expires_at: Option<i64>,
     /// 正在向 GitHub 验证令牌
     login_busy: bool,
     /// 登录页的错误提示
@@ -702,6 +1004,13 @@ struct App {
     publish_rx: Receiver<PublishMsg>,
     /// 第 4 步上传的取消标记
     publish_cancel: Option<Arc<AtomicBool>>,
+    /// 第 4 步上传前检查结果（进入页面或点击上传时重新计算）
+    publish_preflight: Option<UploadPreflight>,
+    /// 第 4 步上传失败时记录的失败文件、已完成数量和总文件数
+    publish_failed_file: Option<String>,
+    publish_remaining_files: Vec<String>,
+    publish_upload_done: usize,
+    publish_upload_total: usize,
     release_cancel: Option<Arc<AtomicBool>>,
     /// 第 5 步（Release 发版）的表单与后台状态
     release_root: Option<PathBuf>,
@@ -740,9 +1049,50 @@ struct App {
     release_dup_note: Option<String>,
     release_dup_error: Option<String>,
     release_dup_matches: Vec<github::ReleaseDuplicateMatch>,
+    /// 与上次 Release 逐个附件对比文件名/大小/SHA-256 的说明
+    release_dup_latest_lines: Vec<String>,
     release_dup_sig: Option<String>,
     release_dup_tx: Sender<(String, Result<github::ReleaseDuplicateReport, String>)>,
     release_dup_rx: Receiver<(String, Result<github::ReleaseDuplicateReport, String>)>,
+    /// 新发布 Release 时是否存为草稿 / 标记为预发布
+    release_draft: bool,
+    release_prerelease: bool,
+    /// 发布 Release 时指定的目标分支（留空 = 仓库默认分支）和仓库已有分支/标签
+    release_target_branch: String,
+    release_branches: Vec<String>,
+    release_tags: Vec<String>,
+    release_refs_loading: bool,
+    release_refs_error: Option<String>,
+    release_refs_for: String,
+    release_refs_tx: Sender<(String, Result<(Vec<String>, Vec<String>), String>)>,
+    release_refs_rx: Receiver<(String, Result<(Vec<String>, Vec<String>), String>)>,
+    /// 自动重复检测已经尝试过的附件指纹（避免每次刷新页面都重复请求）
+    release_dup_auto_sig: Option<String>,
+    /// 发布成功后逐个附件的校验结果（文件名、大小、SHA-256）
+    release_verify: Vec<String>,
+    /// 刚发布的 Release 是不是草稿（成功页用来显示正确提示）
+    release_created_draft: bool,
+    /// 第 5 步「已有 Release」管理列表
+    release_list: Vec<github::ReleaseRecord>,
+    release_list_loading: bool,
+    release_list_error: Option<String>,
+    release_list_tx: Sender<(String, Result<Vec<github::ReleaseRecord>, String>)>,
+    release_list_rx: Receiver<(String, Result<Vec<github::ReleaseRecord>, String>)>,
+    release_manage_busy: bool,
+    release_manage_error: Option<String>,
+    release_manage_notice: Option<String>,
+    release_manage_tx: Sender<Result<String, String>>,
+    release_manage_rx: Receiver<Result<String, String>>,
+    release_edit_open: bool,
+    release_edit_target: Option<github::ReleaseRecord>,
+    release_edit_title: String,
+    release_edit_notes: String,
+    release_edit_prerelease: bool,
+    release_edit_draft: bool,
+    /// 编辑已有 Release 时新选择、等待上传的附件
+    release_edit_new_assets: Vec<PathBuf>,
+    release_delete_target: Option<github::ReleaseRecord>,
+    release_delete_tag: bool,
     /// 第 5 步从 GitHub 账号读取到的已有仓库列表
     repos_loading: bool,
     repos_loaded: bool,
@@ -750,11 +1100,30 @@ struct App {
     repos_error: Option<String>,
     repos_tx: Sender<Result<Vec<github::RepoSummary>, String>>,
     repos_rx: Receiver<Result<Vec<github::RepoSummary>, String>>,
+    /// 仓库设置弹窗：重命名、修改简介、切换公开/私有、删除仓库
+    repo_settings_open: bool,
+    repo_settings_old_full: String,
+    repo_settings_owner: String,
+    repo_settings_name: String,
+    repo_settings_desc: String,
+    repo_settings_private: bool,
+    repo_settings_show_delete: bool,
+    repo_settings_delete_input: String,
+    repo_settings_busy: bool,
+    repo_settings_error: Option<String>,
+    repo_settings_notice: Option<String>,
+    repo_settings_tx: Sender<Result<RepoManageOutcome, String>>,
+    repo_settings_rx: Receiver<Result<RepoManageOutcome, String>>,
     /// 编辑已有仓库里的文件（在软件里直接查看、修改、上传、删除文件，新建文件夹）
     edit_repo_name: String,
     edit_branch: String,
     edit_path: String,
     edit_entries: Vec<github::RepoEntry>,
+    /// 递归搜索时用到的仓库全部文件（按仓库+分支缓存，搜索时按需读取）
+    edit_tree_files: Vec<github::RepoTreeFile>,
+    edit_tree_key: String,
+    edit_tree_loading: bool,
+    edit_tree_error: Option<String>,
     edit_dir_loaded: bool,
     edit_file: Option<EditFileState>,
     edit_working: bool,
@@ -793,6 +1162,33 @@ struct App {
     edit_missing_selected: HashSet<String>,
     /// 是否正在等待用户确认批量删除仓库多余文件
     edit_delete_missing_confirm: bool,
+    /// 批量替换本地更新文件时勾选的文件（小写路径）
+    edit_replace_selected: HashSet<String>,
+    /// 是否展开批量替换的勾选清单
+    edit_replace_panel_open: bool,
+    /// 真正的文本 Diff 弹窗
+    edit_diff_open: bool,
+    edit_diff_loading: bool,
+    edit_diff_error: Option<String>,
+    edit_diff_result: Option<DiffResult>,
+    edit_diff_title: String,
+    edit_diff_tx: Sender<Result<DiffResult, String>>,
+    edit_diff_rx: Receiver<Result<DiffResult, String>>,
+    /// 保存前发现远端文件被改过时的冲突提示
+    edit_save_conflict: Option<EditSaveConflict>,
+    /// 仓库文件最后提交时间缓存（key = 仓库全名:路径）
+    edit_mtime_cache: HashMap<String, u64>,
+    edit_mtime_pending: HashSet<String>,
+    /// 每个仓库各自的代数：修改过仓库文件后递增，用来忽略修改前发出、修改后才回来的旧时间结果
+    edit_mtime_generations: HashMap<String, u64>,
+    /// 当前正在进行的上传/删除操作会影响哪些文件路径、哪些文件夹下的文件（只清这些文件的时间缓存）
+    edit_mtime_invalidate_paths: Vec<String>,
+    edit_mtime_invalidate_folders: Vec<String>,
+    /// 文件列表搜索与类型筛选
+    edit_search: String,
+    edit_type_filter: usize,
+    /// 最近一次批量删除前导出的操作记录
+    edit_delete_log: Option<PathBuf>,
     edit_compare_error: Option<String>,
     edit_compare_tx: Sender<CompareMsg>,
     edit_compare_rx: Receiver<CompareMsg>,
@@ -813,6 +1209,8 @@ impl App {
     fn new(initial: Option<PathBuf>, window_size: [f32; 2]) -> Self {
         let (tx, rx) = channel();
         let settings = store::Settings::load();
+        // 启动时把设置里的代理和超时时间应用到所有 GitHub 请求
+        github::set_network_config(&settings.proxy, settings.timeout_secs);
         // 启动参数带了文件夹就直接扫描它；没有带的话，按设置决定是否自动重新扫描上次的文件夹。
         let (path_input, auto_scan, startup_error) = match initial {
             Some(p) => (p.display().to_string(), true, None),
@@ -841,10 +1239,15 @@ impl App {
         let (publish_tx, publish_rx) = channel();
         let (release_tx, release_rx) = channel();
         let (release_dup_tx, release_dup_rx) = channel();
+        let (release_list_tx, release_list_rx) = channel();
+        let (release_refs_tx, release_refs_rx) = channel();
+        let (release_manage_tx, release_manage_rx) = channel();
         let (repos_tx, repos_rx) = channel();
+        let (repo_settings_tx, repo_settings_rx) = channel();
         let (latest_tx, latest_rx) = channel();
         let (edit_tx, edit_rx) = channel();
         let (edit_compare_tx, edit_compare_rx) = channel();
+        let (edit_diff_tx, edit_diff_rx) = channel();
         let (update_tx, update_rx) = channel();
         Self {
             path_input,
@@ -865,6 +1268,7 @@ impl App {
             show_token: false,
             github_user: saved_user,
             github_scopes: None,
+            token_expires_at: None,
             login_busy: false,
             login_error: None,
             login_note: None,
@@ -913,6 +1317,11 @@ impl App {
             publish_tx,
             publish_rx,
             publish_cancel: None,
+            publish_preflight: None,
+            publish_failed_file: None,
+            publish_remaining_files: Vec::new(),
+            publish_upload_done: 0,
+            publish_upload_total: 0,
             release_cancel: None,
             release_root: None,
             release_repo_name: String::new(),
@@ -942,19 +1351,69 @@ impl App {
             release_dup_note: None,
             release_dup_error: None,
             release_dup_matches: Vec::new(),
+            release_dup_latest_lines: Vec::new(),
             release_dup_sig: None,
             release_dup_tx,
             release_dup_rx,
+            release_draft: false,
+            release_prerelease: false,
+            release_target_branch: String::new(),
+            release_branches: Vec::new(),
+            release_tags: Vec::new(),
+            release_refs_loading: false,
+            release_refs_error: None,
+            release_refs_for: String::new(),
+            release_refs_tx,
+            release_refs_rx,
+            release_dup_auto_sig: None,
+            release_verify: Vec::new(),
+            release_created_draft: false,
+            release_list: Vec::new(),
+            release_list_loading: false,
+            release_list_error: None,
+            release_list_tx,
+            release_list_rx,
+            release_manage_busy: false,
+            release_manage_error: None,
+            release_manage_notice: None,
+            release_manage_tx,
+            release_manage_rx,
+            release_edit_open: false,
+            release_edit_target: None,
+            release_edit_title: String::new(),
+            release_edit_notes: String::new(),
+            release_edit_prerelease: false,
+            release_edit_draft: false,
+            release_edit_new_assets: Vec::new(),
+            release_delete_target: None,
+            release_delete_tag: false,
             repos_loading: false,
             repos_loaded: false,
             repos_list: Vec::new(),
             repos_error: None,
             repos_tx,
             repos_rx,
+            repo_settings_open: false,
+            repo_settings_old_full: String::new(),
+            repo_settings_owner: String::new(),
+            repo_settings_name: String::new(),
+            repo_settings_desc: String::new(),
+            repo_settings_private: false,
+            repo_settings_show_delete: false,
+            repo_settings_delete_input: String::new(),
+            repo_settings_busy: false,
+            repo_settings_error: None,
+            repo_settings_notice: None,
+            repo_settings_tx,
+            repo_settings_rx,
             edit_repo_name: String::new(),
             edit_branch: settings.default_branch.clone(),
             edit_path: String::new(),
             edit_entries: Vec::new(),
+            edit_tree_files: Vec::new(),
+            edit_tree_key: String::new(),
+            edit_tree_loading: false,
+            edit_tree_error: None,
             edit_dir_loaded: false,
             edit_file: None,
             edit_working: false,
@@ -981,6 +1440,24 @@ impl App {
             edit_new_selected: HashSet::new(),
             edit_missing_selected: HashSet::new(),
             edit_delete_missing_confirm: false,
+            edit_replace_selected: HashSet::new(),
+            edit_replace_panel_open: false,
+            edit_diff_open: false,
+            edit_diff_loading: false,
+            edit_diff_error: None,
+            edit_diff_result: None,
+            edit_diff_title: String::new(),
+            edit_diff_tx,
+            edit_diff_rx,
+            edit_save_conflict: None,
+            edit_mtime_cache: HashMap::new(),
+            edit_mtime_pending: HashSet::new(),
+            edit_mtime_generations: HashMap::new(),
+            edit_mtime_invalidate_paths: Vec::new(),
+            edit_mtime_invalidate_folders: Vec::new(),
+            edit_search: String::new(),
+            edit_type_filter: 0,
+            edit_delete_log: None,
             edit_compare_error: None,
             edit_compare_tx,
             edit_compare_rx,
@@ -1017,6 +1494,7 @@ impl App {
                 github::clear_auth();
                 self.github_user = None;
                 self.github_scopes = None;
+                self.token_expires_at = None;
                 self.token_input.clear();
                 self.show_token = false;
                 self.login_error = None;
@@ -1036,6 +1514,10 @@ impl App {
         self.edit_branch = self.settings.default_branch.clone();
         self.edit_path.clear();
         self.edit_entries.clear();
+        self.edit_tree_files.clear();
+        self.edit_tree_key.clear();
+        self.edit_tree_loading = false;
+        self.edit_tree_error = None;
         self.edit_dir_loaded = false;
         self.edit_file = None;
         self.edit_working = false;
@@ -1052,6 +1534,14 @@ impl App {
         self.edit_auto_select_pending = false;
         self.edit_compare_after_scan_for = None;
         self.edit_compare_cache.clear();
+        self.edit_mtime_cache.clear();
+        self.edit_mtime_pending.clear();
+        self.edit_mtime_generations.clear();
+        self.edit_mtime_invalidate_paths.clear();
+        self.edit_mtime_invalidate_folders.clear();
+        self.edit_search.clear();
+        self.edit_type_filter = 0;
+        self.edit_delete_log = None;
         self.clear_edit_compare();
     }
 
@@ -1063,7 +1553,14 @@ impl App {
         self.edit_compare_stale_note = None;
         self.edit_new_selected.clear();
         self.edit_missing_selected.clear();
+        self.edit_replace_selected.clear();
+        self.edit_replace_panel_open = false;
         self.edit_delete_missing_confirm = false;
+        self.edit_diff_open = false;
+        self.edit_diff_loading = false;
+        self.edit_diff_error = None;
+        self.edit_diff_result = None;
+        self.edit_save_conflict = None;
     }
 
     /// 仓库里的文件被修改后，当前仓库的旧对比记录就不准了：删掉它的缓存并清空显示
@@ -1071,6 +1568,9 @@ impl App {
         if let Some(full) = self.edit_repo_full_name() {
             let key = edit_compare_key(&full, &self.edit_branch);
             self.edit_compare_cache.remove(&key);
+            let prefix = format!("{}:", full.to_lowercase());
+            self.edit_mtime_cache.retain(|k, _| !k.starts_with(&prefix));
+            self.edit_mtime_pending.retain(|k| !k.starts_with(&prefix));
         }
         self.clear_edit_compare();
     }
@@ -1087,6 +1587,12 @@ impl App {
             .iter()
             .map(|f| f.target.to_lowercase())
             .collect();
+        self.edit_replace_selected = r
+            .updated_files
+            .keys()
+            .cloned()
+            .collect();
+        self.edit_replace_panel_open = false;
         self.edit_delete_missing_confirm = false;
         self.edit_compare_stale_note = None;
         self.edit_compare = Some(r);
@@ -1210,6 +1716,10 @@ impl App {
         self.edit_branch = branch;
         self.edit_path.clear();
         self.edit_entries.clear();
+        self.edit_tree_files.clear();
+        self.edit_tree_key.clear();
+        self.edit_tree_loading = false;
+        self.edit_tree_error = None;
         self.edit_dir_loaded = false;
         self.edit_file = None;
         self.edit_error = None;
@@ -1217,6 +1727,8 @@ impl App {
         self.edit_notice_timer = None;
         self.edit_delete_pending = None;
         self.edit_new_name.clear();
+        self.edit_search.clear();
+        self.edit_type_filter = 0;
         self.edit_pending_upload = None;
         self.edit_retry = None;
         self.edit_cancelled_note = None;
@@ -1384,6 +1896,79 @@ impl App {
     }
 
     /// 一键把所有「本地较新」的同名文件（包括所有子文件夹里的）替换到 GitHub 仓库
+    /// 打开某个「本地有更新」文件的文本 Diff：后台读取仓库旧版本内容并与本地文件按行比较。
+    fn start_edit_diff(&mut self, target: &str, ctx: &egui::Context) {
+        if self.edit_diff_loading {
+            return;
+        }
+        let Some(cmp) = self.edit_compare.clone() else {
+            return;
+        };
+        let Some(up) = cmp.updated_files.get(&target.to_lowercase()).cloned() else {
+            return;
+        };
+        let Some(full) = self.edit_repo_full_name() else {
+            self.edit_diff_error = Some("请先选择要编辑的 GitHub 仓库。".into());
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            self.edit_diff_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let branch = self.edit_branch.clone();
+        let path = up.target.clone();
+        let local_path = up.local_path.clone();
+        self.edit_diff_open = true;
+        self.edit_diff_loading = true;
+        self.edit_diff_error = None;
+        self.edit_diff_result = None;
+        self.edit_diff_title = path.clone();
+        let tx = self.edit_diff_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<DiffResult, String> {
+                let local_bytes = std::fs::read(&local_path)
+                    .map_err(|e| format!("读取本地文件失败：{}", e))?;
+                let local_text = match String::from_utf8(local_bytes) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        return Ok(DiffResult {
+                            title: path.clone(),
+                            lines: Vec::new(),
+                            added: 0,
+                            removed: 0,
+                            note: Some(
+                                "这是二进制文件（比如图片、exe、压缩包），不能按行比较文本；可以按文件大小和修改时间判断是否替换。"
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                };
+                let remote = github::get_repo_file(&token, &full, &path, &branch)
+                    .map_err(|e| format!("读取仓库旧版本失败：{}", e))?;
+                let (lines, added, removed, truncated) =
+                    compute_line_diff(&remote.content, &local_text);
+                let note = if truncated {
+                    Some("差异行数太多，这里只显示前一部分。".to_string())
+                } else if added == 0 && removed == 0 {
+                    Some("仓库旧版本和本地文件内容一模一样，没有文本差异。".to_string())
+                } else {
+                    None
+                };
+                Ok(DiffResult {
+                    title: format!("{}（仓库旧版本 → 本地新版本）", path),
+                    lines,
+                    added,
+                    removed,
+                    note,
+                })
+            })();
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
     fn start_replace_updates(&mut self, ctx: &egui::Context) {
         if self.edit_working {
             return;
@@ -1392,7 +1977,12 @@ impl App {
             return;
         };
         let mut tasks: Vec<UploadTask> = Vec::new();
-        let mut updates: Vec<&LocalUpdateInfo> = cmp.updated_files.values().collect();
+        let mut updates: Vec<&LocalUpdateInfo> = cmp
+            .updated_files
+            .iter()
+            .filter(|(k, _)| self.edit_replace_selected.contains(*k))
+            .map(|(_, v)| v)
+            .collect();
         updates.sort_by(|a, b| a.target.cmp(&b.target));
         for up in updates {
             if up.local_path.is_file() {
@@ -1406,7 +1996,7 @@ impl App {
         }
         if tasks.is_empty() {
             self.edit_compare_error =
-                Some("当前没有需要替换的本地新文件，可以点「主动扫描对比」重新检查。".into());
+                Some("请先在批量替换清单里勾选要替换的文件。".into());
             return;
         }
         self.edit_compare_error = None;
@@ -1490,7 +2080,17 @@ impl App {
             return;
         }
         let branch = self.edit_branch.clone();
+        let log_path = match store::write_delete_log(&full, &paths) {
+            Ok(p) => p,
+            Err(e) => {
+                self.edit_error = Some(format!("{}，为安全起见没有执行删除。", e));
+                return;
+            }
+        };
+        self.edit_delete_log = Some(log_path);
         let total = paths.len();
+        self.edit_mtime_invalidate_paths = paths.clone();
+        self.edit_mtime_invalidate_folders.clear();
         self.edit_working = true;
         self.clear_edit_cancel();
         self.edit_error = None;
@@ -1610,6 +2210,152 @@ impl App {
         });
     }
 
+    /// 搜索时按需读取仓库全部文件（Git Trees 接口一次取回），支持查找子文件夹里的文件
+    fn edit_tree_key_now(&self) -> String {
+        let full = self.edit_repo_full_name().unwrap_or_default();
+        format!("{}|{}", full, self.edit_branch.trim()).to_lowercase()
+    }
+
+    fn start_fetch_edit_tree(&mut self, ctx: &egui::Context) {
+        if self.edit_tree_loading {
+            return;
+        }
+        let Some(full) = self.edit_repo_full_name() else {
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            return;
+        }
+        let branch = self.edit_branch.clone();
+        let key = self.edit_tree_key_now();
+        self.edit_tree_key = key.clone();
+        self.edit_tree_loading = true;
+        self.edit_tree_error = None;
+        let tx = self.edit_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = github::get_repo_tree_files(&token, &full, &branch).map(|map| {
+                let mut files: Vec<github::RepoTreeFile> = map.into_values().collect();
+                files.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+                files
+            });
+            let _ = tx.send(EditMsg::Tree { key, result });
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 后台读取当前目录里每个文件的最后提交时间（有缓存，不重复请求）。
+    fn start_fetch_edit_mtimes(&mut self, ctx: &egui::Context) {
+        let Some(full) = self.edit_repo_full_name() else {
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            return;
+        }
+        let branch = self.edit_branch.clone();
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        for e in self.edit_entries.iter().filter(|e| !e.is_dir) {
+            let key = format!("{}:{}", full.to_lowercase(), e.path.to_lowercase());
+            if !self.edit_mtime_cache.contains_key(&key) && !self.edit_mtime_pending.contains(&key) {
+                self.edit_mtime_pending.insert(key.clone());
+                jobs.push((key, e.path.clone()));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        // 按设置里的上传并发数同时读取多个文件的最后提交时间（最多 6 路），
+        // 不再一个文件一个文件排队等，文件多时能快很多。
+        let workers = self.settings.upload_workers.clamp(2, 6).min(jobs.len());
+        let generation = *self
+            .edit_mtime_generations
+            .get(&full.to_lowercase())
+            .unwrap_or(&0);
+        let tx = self.edit_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let token = token.as_str();
+            let full = full.as_str();
+            let branch = branch.as_str();
+            std::thread::scope(|scope| {
+                for w in 0..workers {
+                    let chunk: Vec<(String, String)> = jobs
+                        .iter()
+                        .skip(w)
+                        .step_by(workers)
+                        .cloned()
+                        .collect();
+                    let tx = tx.clone();
+                    let ctx = ctx2.clone();
+                    scope.spawn(move || {
+                        for (key, path) in chunk {
+                            let secs =
+                                github::get_path_last_commit_time(token, full, &path, branch)
+                                    .ok()
+                                    .flatten();
+                            let _ = tx.send(EditMsg::Mtime {
+                                key,
+                                secs,
+                                generation,
+                            });
+                            ctx.request_repaint();
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    /// 只清掉本次被修改/上传/删除的文件（或整个被删除文件夹里）的时间缓存，
+    /// 当前仓库里没动过的文件继续使用缓存，不重复请求。
+    fn invalidate_edit_mtime_paths(&mut self, paths: &[String], folders: &[String]) {
+        if paths.is_empty() && folders.is_empty() {
+            return;
+        }
+        let Some(full) = self.edit_repo_full_name() else {
+            return;
+        };
+        let prefix = format!("{}:", full.to_lowercase());
+        for p in paths {
+            let key = format!(
+                "{}{}",
+                prefix,
+                p.trim().trim_matches('/').to_lowercase()
+            );
+            self.edit_mtime_cache.remove(&key);
+            self.edit_mtime_pending.remove(&key);
+        }
+        for folder in folders {
+            let f = folder.trim().trim_matches('/').to_lowercase();
+            if f.is_empty() {
+                continue;
+            }
+            let fp = format!("{}{}/", prefix, f);
+            self.edit_mtime_cache.retain(|k, _| !k.starts_with(&fp));
+            self.edit_mtime_pending.retain(|k| !k.starts_with(&fp));
+        }
+        // 受影响文件在修改前发出的旧请求结果直接丢弃；重新加载目录时再读取新时间
+        self.edit_mtime_pending.retain(|k| !k.starts_with(&prefix));
+        let repo_key = full.to_lowercase();
+        let gen = self.edit_mtime_generations.entry(repo_key).or_insert(0);
+        *gen = gen.wrapping_add(1);
+    }
+
+    /// 保存、上传或删除成功后，清掉当前仓库旧的时间缓存，让文件列表重新读取最新时间
+    fn invalidate_edit_mtime_cache_for_current_repo(&mut self) {
+        let Some(full) = self.edit_repo_full_name() else {
+            return;
+        };
+        let prefix = format!("{}:", full.to_lowercase());
+        self.edit_mtime_cache.retain(|k, _| !k.starts_with(&prefix));
+        self.edit_mtime_pending.retain(|k| !k.starts_with(&prefix));
+        let repo_key = full.to_lowercase();
+        let gen = self.edit_mtime_generations.entry(repo_key).or_insert(0);
+        *gen = gen.wrapping_add(1);
+    }
+
     fn start_open_edit_file(&mut self, path: String, ctx: &egui::Context) {
         if self.edit_working {
             return;
@@ -1639,6 +2385,8 @@ impl App {
         });
     }
 
+    /// 保存前先向 GitHub 查一次远端文件当前的 sha：
+    /// 没变就直接保存；被改过就弹出冲突提示，让用户选择覆盖、重新加载或取消。
     fn start_save_edit_file(&mut self, ctx: &egui::Context) {
         if self.edit_working {
             return;
@@ -1658,7 +2406,7 @@ impl App {
         let branch = self.edit_branch.clone();
         let path = file.path.clone();
         let content = file.content.into_bytes();
-        let sha = file.sha.clone();
+        let opened_sha = file.sha.clone();
         let msg = if file.commit_msg.trim().is_empty() {
             format!("编辑 {}（GitHub 一键发布）", path)
         } else {
@@ -1668,21 +2416,85 @@ impl App {
         self.clear_edit_cancel();
         self.edit_error = None;
         self.edit_notice = None;
-        self.edit_status = "正在保存到 GitHub…".into();
+        self.edit_save_conflict = None;
+        self.edit_status = "正在检查远端文件是否被改过…".into();
         let tx = self.edit_tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let res = github::put_repo_file(
+            let remote_sha = match github::get_file_sha(&token, &full, &path, &branch) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send(EditMsg::Saved(Err(format!(
+                        "保存前检查远端文件失败：{}",
+                        e
+                    ))));
+                    ctx2.request_repaint();
+                    return;
+                }
+            };
+            let opened = opened_sha.clone().unwrap_or_default();
+            let remote_now = remote_sha.clone().unwrap_or_default();
+            if remote_now != opened {
+                let _ = tx.send(EditMsg::SaveConflict {
+                    path,
+                    remote_sha,
+                });
+                ctx2.request_repaint();
+                return;
+            }
+            self_put_edit_file_worker(&tx, &ctx2, &token, &full, &path, &branch, &content, opened_sha.as_deref(), &msg);
+        });
+    }
+
+    /// 用户在冲突提示里选择「用我的版本覆盖」：带着远端最新的 sha 再保存一次。
+    fn start_save_edit_file_force(
+        &mut self,
+        ctx: &egui::Context,
+        remote_sha: Option<String>,
+    ) {
+        if self.edit_working {
+            return;
+        }
+        let Some(file) = self.edit_file.clone() else {
+            return;
+        };
+        let Some(full) = self.edit_repo_full_name() else {
+            self.edit_error = Some("请先选择要编辑的 GitHub 仓库。".into());
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            self.edit_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let branch = self.edit_branch.clone();
+        let path = file.path.clone();
+        let content = file.content.into_bytes();
+        let msg = if file.commit_msg.trim().is_empty() {
+            format!("编辑 {}（GitHub 一键发布）", path)
+        } else {
+            file.commit_msg.trim().to_string()
+        };
+        self.edit_working = true;
+        self.clear_edit_cancel();
+        self.edit_error = None;
+        self.edit_notice = None;
+        self.edit_save_conflict = None;
+        self.edit_status = "正在覆盖保存到 GitHub…".into();
+        let tx = self.edit_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            self_put_edit_file_worker(
+                &tx,
+                &ctx2,
                 &token,
                 &full,
                 &path,
                 &branch,
                 &content,
-                sha.as_deref(),
+                remote_sha.as_deref(),
                 &msg,
             );
-            let _ = tx.send(EditMsg::Saved(res));
-            ctx2.request_repaint();
         });
     }
 
@@ -1700,6 +2512,16 @@ impl App {
         }
         let branch = self.edit_branch.clone();
         let msg = format!("删除 {}（GitHub 一键发布）", path);
+        let log_path = match store::write_delete_log(&full, std::slice::from_ref(&path)) {
+            Ok(p) => p,
+            Err(e) => {
+                self.edit_error = Some(format!("{}，为安全起见没有执行删除。", e));
+                return;
+            }
+        };
+        self.edit_delete_log = Some(log_path);
+        self.edit_mtime_invalidate_paths = vec![path.clone()];
+        self.edit_mtime_invalidate_folders.clear();
         self.edit_working = true;
         self.clear_edit_cancel();
         self.edit_error = None;
@@ -1748,6 +2570,8 @@ impl App {
             return;
         }
         let branch = self.edit_branch.clone();
+        self.edit_mtime_invalidate_paths.clear();
+        self.edit_mtime_invalidate_folders = vec![folder.clone()];
         self.edit_working = true;
         self.clear_edit_cancel();
         self.edit_error = None;
@@ -1782,6 +2606,13 @@ impl App {
                     }
                 }
                 let total = files.len();
+                let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
+                // 删除前先导出操作记录（清单 + 时间 + 仓库），导出失败就不删除
+                let log_path = store::write_delete_log(&full, &paths).map_err(|e| {
+                    format!("{}，为安全起见没有执行删除。", e)
+                })?;
+                let _ = tx.send(EditMsg::DeleteLog(log_path));
+                ctx2.request_repaint();
                 cancel_total = total;
                 let mut deleted = 0usize;
                 for (i, (path, sha)) in files.iter().enumerate() {
@@ -2028,7 +2859,7 @@ impl App {
     /// 上传前先查一次仓库里全部文件路径：有同名文件就停下来让用户确认覆盖，没有就直接上传
     fn start_check_overwrite(
         &mut self,
-        mut tasks: Vec<UploadTask>,
+        tasks: Vec<UploadTask>,
         folder_name: Option<String>,
         ctx: &egui::Context,
     ) {
@@ -2053,28 +2884,43 @@ impl App {
         self.edit_delete_pending = None;
         self.edit_pending_upload = None;
         self.edit_retry = None;
-        self.edit_status = "正在检查仓库里有没有同名文件…".into();
+        self.edit_status = "正在检查仓库里已有文件（同名/内容是否相同）…".into();
         let tx = self.edit_tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let res = github::list_repo_file_paths(&token, &full, &branch).map(|paths| {
+            let res = github::get_repo_tree_files(&token, &full, &branch).map(|tree| {
                 let mut overwrites = Vec::new();
-                for t in &mut tasks {
-                    let known_existing = t
+                let mut unchanged = 0usize;
+                let mut kept: Vec<UploadTask> = Vec::new();
+                for mut t in tasks {
+                    let rf = tree.get(&t.target.to_lowercase());
+                    if let Some(rf) = rf {
+                        // 本地计算 Git blob sha，和仓库已有文件完全一样就跳过，不重复上传
+                        if let Ok(bytes) = std::fs::read(&t.local) {
+                            if github::git_blob_sha(&bytes) == rf.sha {
+                                unchanged += 1;
+                                continue;
+                            }
+                        }
+                        t.sha = Some(rf.sha.clone());
+                        t.overwrite_ok = true;
+                        overwrites.push(t.target.clone());
+                    } else if t
                         .sha
                         .as_ref()
                         .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false);
-                    let exists = known_existing || paths.contains(&t.target.to_lowercase());
-                    if exists {
+                        .unwrap_or(false)
+                    {
                         t.overwrite_ok = true;
                         overwrites.push(t.target.clone());
                     }
+                    kept.push(t);
                 }
                 OverwriteCheckResult {
-                    tasks,
+                    tasks: kept,
                     folder_name,
                     overwrites,
+                    unchanged,
                 }
             });
             let _ = tx.send(EditMsg::OverwriteCheck(res));
@@ -2114,6 +2960,10 @@ impl App {
         self.edit_cancel_requested = false;
         self.edit_work_kind = EditWorkKind::Upload;
         let total = tasks.len();
+        // 记住这次上传涉及哪些文件，成功后只清这些文件的时间缓存
+        self.edit_mtime_invalidate_paths =
+            tasks.iter().map(|t| t.target.clone()).collect();
+        self.edit_mtime_invalidate_folders.clear();
         let use_batch = total > 1;
         self.edit_status = match mode {
             UploadMode::Replace => {
@@ -2133,6 +2983,7 @@ impl App {
         std::thread::spawn(move || {
             let mut queue: VecDeque<UploadTask> = tasks.into();
             let mut count = 0usize;
+            let mut skipped_same = 0usize;
 
             if use_batch {
                 // 多个文件：先把每个文件上传成 Git blob，最后一次性合并成一次提交，
@@ -2187,6 +3038,19 @@ impl App {
                         });
                         ctx2.request_repaint();
                         return;
+                    }
+                    // 如果仓库里已有同名文件且内容哈希完全一样，直接跳过，不重复上传
+                    if let Some(existing_sha) = task
+                        .sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if github::git_blob_sha(&bytes).eq_ignore_ascii_case(existing_sha) {
+                            skipped_same += 1;
+                            count += 1;
+                            continue;
+                        }
                     }
                     match github::create_blob(&token, &full, &bytes) {
                         Ok(sha) => {
@@ -2253,25 +3117,44 @@ impl App {
                         }
                     }
                 }
-                if count > 1 {
+                let uploaded_count = blob_entries.len();
+                let skipped_note = if skipped_same > 0 {
+                    format!("，另外跳过 {} 个内容没有变化的文件", skipped_same)
+                } else {
+                    String::new()
+                };
+                if uploaded_count == 0 {
+                    let ok_msg = if skipped_same > 0 {
+                        format!(
+                            "检查完成：有 {} 个文件内容和仓库里完全一样，已自动跳过上传。",
+                            skipped_same
+                        )
+                    } else {
+                        "没有需要上传的文件。".to_string()
+                    };
+                    let _ = tx.send(EditMsg::Uploaded(Ok(ok_msg)));
+                    ctx2.request_repaint();
+                    return;
+                }
+                if uploaded_count > 1 {
                     let _ = tx.send(EditMsg::Progress(format!(
                         "正在合并提交（共 {} 个文件）…",
-                        count
+                        uploaded_count
                     )));
                     ctx2.request_repaint();
                 }
                 let commit_msg = match mode {
                     UploadMode::Replace => {
-                        format!("用本地新文件替换 {} 个文件（GitHub 一键发布）", count)
+                        format!("用本地新文件替换 {} 个文件（GitHub 一键发布）", uploaded_count)
                     }
                     UploadMode::AddNew => {
-                        format!("添加 {} 个本地新文件（GitHub 一键发布）", count)
+                        format!("添加 {} 个本地新文件（GitHub 一键发布）", uploaded_count)
                     }
                     UploadMode::Normal => match folder_for_msg {
                         Some(ref name) => {
-                            format!("上传文件夹 {}（{} 个文件，GitHub 一键发布）", name, count)
+                            format!("上传文件夹 {}（{} 个文件，GitHub 一键发布）", name, uploaded_count)
                         }
-                        None => format!("上传 {} 个文件（GitHub 一键发布）", count),
+                        None => format!("上传 {} 个文件（GitHub 一键发布）", uploaded_count),
                     },
                 };
                 if let Err(e) =
@@ -2289,19 +3172,22 @@ impl App {
                 }
                 let ok_msg = match mode {
                     UploadMode::Replace => format!(
-                        "已用本地新文件替换仓库里的 {} 个旧文件（已合并为一次提交）。",
-                        count
+                        "已用本地新文件替换仓库里的 {} 个旧文件（已合并为一次提交）{}。",
+                        uploaded_count, skipped_note
                     ),
                     UploadMode::AddNew => format!(
-                        "已把 {} 个本地新文件添加到仓库（已合并为一次提交）。",
-                        count
+                        "已把 {} 个本地新文件添加到仓库（已合并为一次提交）{}。",
+                        uploaded_count, skipped_note
                     ),
                     UploadMode::Normal => match folder_for_msg {
                         Some(ref name) => format!(
-                            "已上传文件夹「{}」，共 {} 个文件（已合并为一次提交）。",
-                            name, count
+                            "已上传文件夹「{}」，共 {} 个文件（已合并为一次提交）{}。",
+                            name, uploaded_count, skipped_note
                         ),
-                        None => format!("已上传 {} 个文件（已合并为一次提交）。", count),
+                        None => format!(
+                            "已上传 {} 个文件（已合并为一次提交）{}。",
+                            uploaded_count, skipped_note
+                        ),
                     },
                 };
                 let _ = tx.send(EditMsg::Uploaded(Ok(ok_msg)));
@@ -2354,6 +3240,18 @@ impl App {
                     });
                     ctx2.request_repaint();
                     return;
+                }
+                if let Some(existing_sha) = task
+                    .sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if github::git_blob_sha(&bytes).eq_ignore_ascii_case(existing_sha) {
+                        skipped_same += 1;
+                        count += 1;
+                        continue;
+                    }
                 }
                 let msg = match mode {
                     UploadMode::Replace => {
@@ -2419,17 +3317,38 @@ impl App {
                 }
                 count += 1;
             }
-            let ok_msg = match mode {
-                UploadMode::Replace => {
-                    format!("已用本地新文件替换仓库里的 {} 个旧文件。", count)
+            let uploaded_now = count.saturating_sub(skipped_same);
+            let skipped_note = if skipped_same > 0 {
+                format!("，跳过 {} 个内容没有变化的文件", skipped_same)
+            } else {
+                String::new()
+            };
+            let ok_msg = if uploaded_now == 0 && skipped_same > 0 {
+                format!(
+                    "检查完成：有 {} 个文件内容和仓库里完全一样，已自动跳过上传。",
+                    skipped_same
+                )
+            } else {
+                match mode {
+                    UploadMode::Replace => format!(
+                        "已用本地新文件替换仓库里的 {} 个旧文件{}。",
+                        uploaded_now, skipped_note
+                    ),
+                    UploadMode::AddNew => format!(
+                        "已把 {} 个本地新文件添加到仓库{}。",
+                        uploaded_now, skipped_note
+                    ),
+                    UploadMode::Normal => match folder_for_msg {
+                        Some(ref name) => format!(
+                            "已上传文件夹「{}」，共 {} 个文件{}。",
+                            name, uploaded_now, skipped_note
+                        ),
+                        None => format!(
+                            "已上传 {} 个文件{}。",
+                            uploaded_now, skipped_note
+                        ),
+                    },
                 }
-                UploadMode::AddNew => {
-                    format!("已把 {} 个本地新文件添加到仓库。", count)
-                }
-                UploadMode::Normal => match folder_for_msg {
-                    Some(ref name) => format!("已上传文件夹「{}」，共 {} 个文件。", name, count),
-                    None => format!("已上传 {} 个文件。", count),
-                },
             };
             let _ = tx.send(EditMsg::Uploaded(Ok(ok_msg)));
             ctx2.request_repaint();
@@ -2588,11 +3507,11 @@ impl App {
             })
             .collect();
         parts.sort();
+        // 只跟账号、仓库和附件文件本身有关；改版本标签不需要重新计算一遍大文件 SHA-256
         format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}",
             user.to_lowercase(),
             self.release_repo_name.trim().to_lowercase(),
-            self.release_tag.trim(),
             parts.join("|")
         )
     }
@@ -2617,6 +3536,7 @@ impl App {
                 self.release_dup_error = Some(format!("先选好仓库：{}", e));
                 self.release_dup_note = None;
                 self.release_dup_matches.clear();
+                self.release_dup_latest_lines.clear();
                 return;
             }
         };
@@ -2626,6 +3546,7 @@ impl App {
         self.release_dup_note = None;
         self.release_dup_error = None;
         self.release_dup_matches.clear();
+        self.release_dup_latest_lines.clear();
         if assets.is_empty() {
             self.release_dup_note =
                 Some("当前没有勾选任何要上传的附件。请先勾选安装包，再点检测。".into());
@@ -2642,6 +3563,602 @@ impl App {
         });
     }
 
+    /// 第 5 步：读取当前仓库已有的 Release 列表，供「已有 Release」管理区显示。
+    fn start_fetch_releases(&mut self, ctx: &egui::Context) {
+        let Some(user) = self.github_user.clone() else {
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            return;
+        }
+        let repo = match github::validate_repo_name(&self.release_repo_name) {
+            Ok(n) => n,
+            Err(_) => {
+                self.release_list.clear();
+                self.release_list_loading = false;
+                self.release_list_error = None;
+                return;
+            }
+        };
+        let full = format!("{}/{}", user, repo);
+        self.release_list_loading = true;
+        self.release_list_error = None;
+        let tx = self.release_list_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = github::list_releases(&token, &full);
+            let _ = tx.send((full, res));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 第 5 步：读取仓库的分支列表和已有标签列表（用于选择目标分支和已有标签）
+    fn start_fetch_release_refs(&mut self, ctx: &egui::Context) {
+        if self.release_refs_loading {
+            return;
+        }
+        let Some(user) = self.github_user.clone() else {
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            return;
+        }
+        let repo = match github::validate_repo_name(&self.release_repo_name) {
+            Ok(n) => n,
+            Err(_) => {
+                self.release_branches.clear();
+                self.release_tags.clear();
+                self.release_refs_for.clear();
+                self.release_refs_error = None;
+                return;
+            }
+        };
+        let full = format!("{}/{}", user, repo);
+        self.release_refs_loading = true;
+        self.release_refs_error = None;
+        self.release_refs_for = full.clone();
+        let tx = self.release_refs_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(Vec<String>, Vec<String>), String> {
+                let branches = github::list_repo_branches(&token, &full)?;
+                let tags = github::list_repo_tags(&token, &full)?;
+                Ok((branches, tags))
+            })();
+            let _ = tx.send((full, res));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 第 5 步：删除已有 Release 里的某个附件。
+    fn start_delete_release_asset(
+        &mut self,
+        ctx: &egui::Context,
+        target: &github::ReleaseRecord,
+        asset: &github::ReleaseAssetInfo,
+    ) {
+        if self.release_manage_busy {
+            return;
+        }
+        let Some(user) = self.github_user.clone() else {
+            self.release_manage_error = Some("请先登录 GitHub，再修改 Release 附件。".into());
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            self.release_manage_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let repo = match github::validate_repo_name(&self.release_repo_name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.release_manage_error = Some(format!("仓库名不正确：{}", e));
+                return;
+            }
+        };
+        let full = format!("{}/{}", user, repo);
+        let asset_id = asset.id;
+        let asset_name = asset.name.clone();
+        let tag = target.tag_name.clone();
+        self.release_manage_busy = true;
+        self.release_manage_error = None;
+        self.release_manage_notice = None;
+        let tx = self.release_manage_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = github::delete_release_asset(&token, &full, asset_id).map(|_| {
+                format!("已删除 Release「{}」的附件「{}」。", tag, asset_name)
+            });
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 第 5 步：给已有 Release 上传新附件；同名附件会先删掉旧附件再上传（替换）。
+    fn start_upload_release_assets(
+        &mut self,
+        ctx: &egui::Context,
+        target: &github::ReleaseRecord,
+        files: Vec<PathBuf>,
+    ) {
+        if self.release_manage_busy || files.is_empty() {
+            return;
+        }
+        let Some(user) = self.github_user.clone() else {
+            self.release_manage_error = Some("请先登录 GitHub，再上传附件。".into());
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            self.release_manage_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let repo = match github::validate_repo_name(&self.release_repo_name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.release_manage_error = Some(format!("仓库名不正确：{}", e));
+                return;
+            }
+        };
+        let full = format!("{}/{}", user, repo);
+        let upload_url = if target.upload_url.trim().is_empty() {
+            format!(
+                "https://uploads.github.com/repos/{}/releases/{}/assets{{?name,label}}",
+                full, target.id
+            )
+        } else {
+            target.upload_url.clone()
+        };
+        let target_id = target.id;
+        let tag = target.tag_name.clone();
+        let existing_assets = target.assets.clone();
+        self.release_manage_busy = true;
+        self.release_manage_error = None;
+        self.release_manage_notice = None;
+        let tx = self.release_manage_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<String, String> {
+                if target_id == 0 {
+                    return Err("这个 Release 缺少编号，请刷新 Release 列表后再上传附件。".into());
+                }
+                let mut uploaded_names: Vec<String> = Vec::new();
+                let mut replaced_names: Vec<String> = Vec::new();
+                for path in &files {
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if file_name.trim().is_empty() {
+                        return Err(format!("找不到文件名：{}", path.display()));
+                    }
+                    // 同名附件（不区分大小写）先删除旧附件，再上传新附件，实现「替换同名附件」
+                    let same_name: Vec<github::ReleaseAssetInfo> = existing_assets
+                        .iter()
+                        .filter(|a| a.name.eq_ignore_ascii_case(&file_name))
+                        .cloned()
+                        .collect();
+                    for old in &same_name {
+                        if old.id == 0 {
+                            return Err(format!(
+                                "同名旧附件「{}」缺少编号，无法自动替换；请刷新 Release 列表后再试。",
+                                old.name
+                            ));
+                        }
+                        github::delete_release_asset(&token, &full, old.id)?;
+                    }
+                    github::upload_release_asset(&token, &upload_url, path, &file_name, |_| {}, None)?;
+                    uploaded_names.push(file_name.clone());
+                    if !same_name.is_empty() {
+                        replaced_names.push(file_name);
+                    }
+                }
+                // 上传完成后核对附件：文件名、大小、SHA-256
+                let remote_assets = github::list_release_assets(&token, &full, target_id).unwrap_or_default();
+                let mut verify_lines: Vec<String> = Vec::new();
+                for path in &files {
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let local_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    let local_sha = github::release_local_file_sha256(path, &file_name).ok();
+                    match remote_assets
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&file_name))
+                    {
+                        Some(asset) => {
+                            let size_ok = asset.size == local_size;
+                            let remote_digest = asset
+                                .digest
+                                .as_deref()
+                                .map(|d| {
+                                    d.trim()
+                                        .to_lowercase()
+                                        .trim_start_matches("sha256:")
+                                        .to_string()
+                                })
+                                .filter(|d| !d.is_empty());
+                            let sha_note = match (remote_digest.as_deref(), local_sha.as_deref()) {
+                                (Some(rd), Some(ls)) => {
+                                    if rd.eq_ignore_ascii_case(ls) {
+                                        "SHA-256 一致".to_string()
+                                    } else {
+                                        "SHA-256 不一致".to_string()
+                                    }
+                                }
+                                _ => "GitHub 未返回 SHA-256，已核对文件名和大小".to_string(),
+                            };
+                            if size_ok {
+                                verify_lines.push(format!(
+                                    "✓ {}：大小一致（{}），{}",
+                                    file_name,
+                                    format_size(local_size),
+                                    sha_note
+                                ));
+                            } else {
+                                verify_lines.push(format!(
+                                    "✗ {}：大小不一致（本地 {}，GitHub {}），{}",
+                                    file_name,
+                                    format_size(local_size),
+                                    format_size(asset.size),
+                                    sha_note
+                                ));
+                            }
+                        }
+                        None => verify_lines.push(format!(
+                            "✗ {}：上传后没有在 Release 附件里找到它，请刷新列表确认",
+                            file_name
+                        )),
+                    }
+                }
+                let mut summary = format!(
+                    "附件上传完成（Release「{}」，共 {} 个）",
+                    tag,
+                    uploaded_names.len()
+                );
+                if !replaced_names.is_empty() {
+                    summary.push_str(&format!(
+                        "，其中替换同名旧附件 {} 个：{}",
+                        replaced_names.len(),
+                        replaced_names.join("、")
+                    ));
+                }
+                if verify_lines.is_empty() {
+                    summary.push_str("；附件已上传，但暂时没有读取到校验结果，请刷新列表确认");
+                } else {
+                    summary.push_str("；附件校验：");
+                    summary.push_str(&verify_lines.join("；"));
+                }
+                Ok(summary)
+            })();
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 第 5 步：保存对已有 Release 标题/说明/预发布/草稿状态的修改。
+    fn start_update_release(
+        &mut self,
+        ctx: &egui::Context,
+        target: &github::ReleaseRecord,
+        title: &str,
+        notes: &str,
+        draft: bool,
+        prerelease: bool,
+    ) {
+        if self.release_manage_busy {
+            return;
+        }
+        let Some(user) = self.github_user.clone() else {
+            self.release_manage_error = Some("请先登录 GitHub，再修改 Release。".into());
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            self.release_manage_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let repo = match github::validate_repo_name(&self.release_repo_name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.release_manage_error = Some(format!("仓库名不正确：{}", e));
+                return;
+            }
+        };
+        let full = format!("{}/{}", user, repo);
+        let id = target.id;
+        let tag = target.tag_name.clone();
+        let title = title.trim().to_string();
+        let notes = notes.to_string();
+        self.release_manage_busy = true;
+        self.release_manage_error = None;
+        self.release_manage_notice = None;
+        let tx = self.release_manage_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = github::update_release(&token, &full, id, &title, &notes, draft, prerelease)
+                .map(|_| format!("已保存 Release「{}」的修改。", tag));
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 第 5 步：删除已有 Release（可选择同时删除 Git 标签）。
+    fn start_delete_release(
+        &mut self,
+        ctx: &egui::Context,
+        target: &github::ReleaseRecord,
+        delete_tag: bool,
+    ) {
+        if self.release_manage_busy {
+            return;
+        }
+        let Some(user) = self.github_user.clone() else {
+            self.release_manage_error = Some("请先登录 GitHub，再删除 Release。".into());
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            self.release_manage_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let repo = match github::validate_repo_name(&self.release_repo_name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.release_manage_error = Some(format!("仓库名不正确：{}", e));
+                return;
+            }
+        };
+        let full = format!("{}/{}", user, repo);
+        let id = target.id;
+        let tag = target.tag_name.clone();
+        self.release_manage_busy = true;
+        self.release_manage_error = None;
+        self.release_manage_notice = None;
+        let tx = self.release_manage_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = github::delete_release(&token, &full, id, &tag, delete_tag).map(|_| {
+                if delete_tag {
+                    format!("已删除 Release「{}」和对应的 Git 标签。", tag)
+                } else {
+                    format!("已删除 Release「{}」（Git 标签已保留）。", tag)
+                }
+            });
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 打开仓库设置弹窗：用当前编辑仓库的信息初始化表单。
+    fn open_repo_settings(&mut self) {
+        let Some(user) = self.github_user.clone() else {
+            return;
+        };
+        let name = self.edit_repo_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let full = format!("{}/{}", user, name);
+        let matched = self
+            .repos_list
+            .iter()
+            .find(|r| {
+                r.full_name
+                    .split_once('/')
+                    .map(|(_, n)| n.eq_ignore_ascii_case(&name))
+                    .unwrap_or(false)
+            })
+            .cloned();
+        self.repo_settings_old_full = matched
+            .as_ref()
+            .map(|r| r.full_name.clone())
+            .unwrap_or(full);
+        self.repo_settings_owner = user;
+        self.repo_settings_name = matched
+            .as_ref()
+            .and_then(|r| r.full_name.split_once('/').map(|(_, n)| n.to_string()))
+            .unwrap_or(name);
+        self.repo_settings_desc = matched
+            .as_ref()
+            .map(|r| r.description.clone())
+            .unwrap_or_default();
+        self.repo_settings_private = matched.as_ref().map(|r| r.private).unwrap_or(false);
+        self.repo_settings_show_delete = false;
+        self.repo_settings_delete_input.clear();
+        self.repo_settings_busy = false;
+        self.repo_settings_error = None;
+        self.repo_settings_notice = None;
+        self.repo_settings_open = true;
+    }
+
+    fn start_save_repo_settings(&mut self, ctx: &egui::Context) {
+        if self.repo_settings_busy {
+            return;
+        }
+        if self.github_user.is_none() {
+            self.repo_settings_error = Some("请先登录 GitHub，再修改仓库设置。".into());
+            return;
+        }
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            self.repo_settings_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let new_name = match github::validate_repo_name(&self.repo_settings_name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.repo_settings_error = Some(e);
+                return;
+            }
+        };
+        let old_full = self.repo_settings_old_full.clone();
+        let description = self.repo_settings_desc.clone();
+        let private = self.repo_settings_private;
+        self.repo_settings_busy = true;
+        self.repo_settings_error = None;
+        self.repo_settings_notice = None;
+        let tx = self.repo_settings_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = github::update_repo_settings(&token, &old_full, &new_name, &description, private)
+                .map(|r| RepoManageOutcome::Saved {
+                    old_full,
+                    new_full: r.full_name,
+                    html_url: r.html_url,
+                    description: r.description,
+                    private: r.private,
+                });
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
+    fn start_delete_repo_settings(&mut self, ctx: &egui::Context) {
+        if self.repo_settings_busy {
+            return;
+        }
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            self.repo_settings_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let full = self.repo_settings_old_full.clone();
+        if full.trim().is_empty() {
+            self.repo_settings_error = Some("当前没有选中要删除的仓库。".into());
+            return;
+        }
+        self.repo_settings_busy = true;
+        self.repo_settings_error = None;
+        self.repo_settings_notice = None;
+        let tx = self.repo_settings_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = github::delete_repo(&token, &full)
+                .map(|_| RepoManageOutcome::Deleted { full_name: full });
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 仓库设置保存/删除成功后的本地状态同步。
+    fn apply_repo_manage_outcome(&mut self, outcome: RepoManageOutcome, ctx: &egui::Context) {
+        match outcome {
+            RepoManageOutcome::Saved {
+                old_full,
+                new_full,
+                html_url,
+                description,
+                private,
+            } => {
+                let old_name = old_full
+                    .split_once('/')
+                    .map(|(_, n)| n.to_string())
+                    .unwrap_or_else(|| old_full.clone());
+                let new_name = new_full
+                    .split_once('/')
+                    .map(|(_, n)| n.to_string())
+                    .unwrap_or_else(|| new_full.clone());
+                for r in &mut self.repos_list {
+                    if r.full_name.eq_ignore_ascii_case(&old_full) {
+                        r.full_name = new_full.clone();
+                        r.description = description.clone();
+                        r.private = private;
+                    }
+                }
+                if self.edit_repo_name.eq_ignore_ascii_case(&old_name) {
+                    self.edit_compare_cache.clear();
+                    self.clear_edit_compare();
+                    let branch = self.edit_branch.clone();
+                    self.select_edit_repo(&new_full, branch.clone(), ctx);
+                    if let Some(rep) = self.report.clone() {
+                        let _ = store::write_repo_marker_if_needed(
+                            &rep.root,
+                            &new_full,
+                            &html_url,
+                            &branch,
+                        );
+                    }
+                }
+                if self.release_repo_name.eq_ignore_ascii_case(&old_name) {
+                    self.release_repo_name = new_name;
+                }
+                if self
+                    .release_saved_full
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case(&old_full))
+                    .unwrap_or(false)
+                {
+                    self.release_saved_full = Some(new_full.clone());
+                }
+                if self
+                    .publish_full_name
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case(&old_full))
+                    .unwrap_or(false)
+                {
+                    self.publish_full_name = Some(new_full.clone());
+                }
+                self.repo_settings_open = false;
+                self.repo_settings_notice = Some(format!(
+                    "已保存仓库设置：{}（{}）",
+                    new_full,
+                    if private { "私有仓库" } else { "公开仓库" }
+                ));
+                self.start_fetch_repos(ctx);
+            }
+            RepoManageOutcome::Deleted { full_name } => {
+                let name = full_name
+                    .split_once('/')
+                    .map(|(_, n)| n.to_string())
+                    .unwrap_or_else(|| full_name.clone());
+                self.repos_list
+                    .retain(|r| !r.full_name.eq_ignore_ascii_case(&full_name));
+                if self.edit_repo_name.eq_ignore_ascii_case(&name) {
+                    self.edit_repo_name.clear();
+                    self.edit_branch = self.settings.default_branch.clone();
+                    self.edit_path.clear();
+                    self.edit_entries.clear();
+                    self.edit_tree_files.clear();
+                    self.edit_tree_key.clear();
+                    self.edit_tree_loading = false;
+                    self.edit_tree_error = None;
+                    self.edit_dir_loaded = false;
+                    self.edit_file = None;
+                    self.edit_working = false;
+                    self.edit_status.clear();
+                    self.edit_error = None;
+                    self.edit_delete_pending = None;
+                    self.edit_pending_upload = None;
+                    self.edit_retry = None;
+                    self.edit_compare_cache.clear();
+                    self.clear_edit_compare();
+                }
+                if self.release_repo_name.eq_ignore_ascii_case(&name) {
+                    self.release_repo_name.clear();
+                    self.release_list.clear();
+                    self.release_url = None;
+                    self.release_full_name = None;
+                }
+                if self
+                    .release_saved_full
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case(&full_name))
+                    .unwrap_or(false)
+                {
+                    self.release_saved_full = None;
+                }
+                self.repo_settings_open = false;
+                self.repo_settings_notice =
+                    Some(format!("已删除仓库：{}（不可恢复）", full_name));
+                self.start_fetch_repos(ctx);
+            }
+        }
+    }
+
     /// 第 5 步：给已有仓库发布Release，并把勾选的安装包作为附件上传。
     /// 不会重新上传源码，也不会新建仓库；不要求先扫描本地文件夹。
     fn start_release(&mut self, ctx: &egui::Context) {
@@ -2655,6 +4172,14 @@ impl App {
         let token = self.token_input.trim().to_string();
         if token.is_empty() {
             self.release_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let preflight = self.compute_release_preflight();
+        if !preflight.errors.is_empty() {
+            self.release_error = Some(format!(
+                "发布前检查没通过：\n{}",
+                preflight.errors.join("\n")
+            ));
             return;
         }
         let repo_name = match github::validate_repo_name(&self.release_repo_name) {
@@ -2680,6 +4205,9 @@ impl App {
         let title = self.release_title.trim().to_string();
         let title = if title.is_empty() { tag.clone() } else { title };
         let notes = self.release_notes.clone();
+        let draft = self.release_draft;
+        let prerelease = self.release_prerelease;
+        let target_branch = self.release_target_branch.trim().to_string();
 
         // 安装包来源一：扫描过本地文件夹时，从「已跳过」里勾选的安装包
         // 安装包来源二：用户在「选择安装包文件…」里手动选的文件（不需要扫描文件夹）
@@ -2691,6 +4219,8 @@ impl App {
         self.release_error = None;
         self.release_url = None;
         self.release_full_name = None;
+        self.release_created_draft = draft;
+        self.release_verify.clear();
         self.release_status = "正在准备发布Release…".into();
         let cancel = Arc::new(AtomicBool::new(false));
         self.release_cancel = Some(cancel.clone());
@@ -2698,25 +4228,34 @@ impl App {
         let tx = self.release_tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let res = (|| -> Result<(String, String), String> {
+            let res = (|| -> Result<(String, String, Vec<String>), String> {
                 let _ = tx.send(PublishMsg::Progress("正在创建 Release…".into()));
                 if cancel.load(Ordering::Relaxed) {
                     let _ = tx.send(PublishMsg::Cancelled(
                         "已取消发布Release：还没有创建 Release，没有改动 GitHub 仓库。".into(),
                     ));
-                    return Ok((String::new(), String::new()));
+                    return Ok((String::new(), String::new(), Vec::new()));
                 }
-                let release = github::create_release(&token, &full_name, &tag, &title, &notes)?;
+                let release = github::create_release_with_options(
+                    &token,
+                    &full_name,
+                    &tag,
+                    &title,
+                    &notes,
+                    draft,
+                    prerelease,
+                    &target_branch,
+                )?;
                 let total = assets.len();
                 for (i, (rel, path)) in assets.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
                         let _ = tx.send(PublishMsg::Cancelled(format!(
-                            "已取消发布Release。Release「{}」已经创建，但安装包没有传完（已传 {}/{} 个）；可以到 GitHub 删除这一版后重试，或换一个版本号再试。",
+                            "已取消发布Release。Release「{}」已经创建，但附件没有传完（已传 {}/{} 个）；已上传的附件会保留，可以点下方「已有 Release」里的「编辑」继续上传剩下的附件，或换一个版本号再发布。",
                             tag,
                             i,
                             total
                         )));
-                        return Ok((String::new(), String::new()));
+                        return Ok((String::new(), String::new(), Vec::new()));
                     }
                     let _ = tx.send(PublishMsg::Progress(format!(
                         "正在上传安装包 {}/{}：{}",
@@ -2787,26 +4326,93 @@ impl App {
                         Ok(_) => {}
                         Err(e) if e == github::CANCELLED_ERROR => {
                             let _ = tx.send(PublishMsg::Cancelled(format!(
-                                "已取消发布Release。Release「{}」已经创建，但安装包没有传完（已传 {}/{} 个）；可以到 GitHub 删除这一版后重试，或换一个版本号再试。",
+                                "已取消发布Release。Release「{}」已经创建，但附件没有传完（已传 {}/{} 个）；已上传的附件会保留，可以点下方「已有 Release」里的「编辑」继续上传剩下的附件，或换一个版本号再发布。",
                                 tag,
                                 i,
                                 total
                             )));
-                            return Ok((String::new(), String::new()));
+                            return Ok((String::new(), String::new(), Vec::new()));
                         }
                         Err(e) => {
                             return Err(format!(
-                                "{}。Release 可能已经创建好但附件没传完，可以到 GitHub 的 Releases 页面删除这一版后重试，或换一个版本号再试。",
-                                e
+                                "上传附件「{}」失败：{e}。\nRelease「{}」已经创建，已成功上传 {}/{} 个附件；已上传的附件会保留，可以点下方「已有 Release」里的「编辑」继续上传剩下的附件（同名附件会自动替换），也可以到 GitHub 删除这一版后重新发布。",
+                                file_name, tag, i, total
                             ));
                         }
                     }
                 }
-                Ok((release.html_url, full_name.clone()))
+                // 上传完成后逐个核对 Release 里的附件：文件名、大小、SHA-256
+                let _ = tx.send(PublishMsg::Progress("安装包已上传，正在核对附件校验结果…".into()));
+                let mut verify_lines: Vec<String> = Vec::new();
+                match github::list_release_assets(&token, &full_name, release.id) {
+                    Ok(remote_assets) => {
+                        for (rel, path) in &assets {
+                            let file_name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| rel.clone());
+                            let local_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                            let local_sha = github::release_local_file_sha256(path, &file_name).ok();
+                            match remote_assets
+                                .iter()
+                                .find(|a| a.name.eq_ignore_ascii_case(&file_name))
+                            {
+                                Some(asset) => {
+                                    let size_ok = asset.size == local_size;
+                                    let remote_digest = asset
+                                        .digest
+                                        .as_deref()
+                                        .map(|d| {
+                                            d.trim()
+                                                .to_lowercase()
+                                                .trim_start_matches("sha256:")
+                                                .to_string()
+                                        })
+                                        .filter(|d| !d.is_empty());
+                                    let sha_note = match (remote_digest.as_deref(), local_sha.as_deref()) {
+                                        (Some(rd), Some(ls)) => {
+                                            if rd.eq_ignore_ascii_case(ls) {
+                                                "SHA-256 一致".to_string()
+                                            } else {
+                                                "SHA-256 不一致".to_string()
+                                            }
+                                        }
+                                        _ => "GitHub 未返回 SHA-256，已核对文件名和大小".to_string(),
+                                    };
+                                    if size_ok {
+                                        verify_lines.push(format!(
+                                            "✓ {}：已上传，大小一致（{}），{}",
+                                            file_name,
+                                            format_size(local_size),
+                                            sha_note
+                                        ));
+                                    } else {
+                                        verify_lines.push(format!(
+                                            "✗ {}：大小不一致（本地 {}，GitHub {}），{}",
+                                            file_name,
+                                            format_size(local_size),
+                                            format_size(asset.size),
+                                            sha_note
+                                        ));
+                                    }
+                                }
+                                None => verify_lines.push(format!(
+                                    "✗ {}：上传完成后没有在 Release 附件里找到它，请打开发布页面确认",
+                                    file_name
+                                )),
+                            }
+                        }
+                    }
+                    Err(e) => verify_lines.push(format!(
+                        "附件已上传，但读取附件校验结果失败：{}。可以点「打开发布页面」在 GitHub 上确认",
+                        e
+                    )),
+                }
+                Ok((release.html_url, full_name.clone(), verify_lines))
             })();
             match res {
-                Ok((url, full)) if !url.is_empty() => {
-                    let _ = tx.send(PublishMsg::Done(Ok((url, full))));
+                Ok((url, full, verify)) if !url.is_empty() => {
+                    let _ = tx.send(PublishMsg::Done(Ok((url, full, verify))));
                 }
                 Ok(_) => {
                     // 取消消息已经在上面发过
@@ -2905,6 +4511,478 @@ impl App {
         self.release_full_name = None;
     }
 
+    /// 第 4 步上传前检查：提前发现超大文件、读不到的文件、令牌过期/权限不足等问题，
+    /// 避免上传到一半才失败。检查结果会逐项写进 items，方便在页面上详细展示。
+    fn compute_upload_preflight(&self) -> UploadPreflight {
+        let mut pf = UploadPreflight::default();
+        match github::validate_repo_name(&self.repo_name) {
+            Ok(n) => pf.ok(format!(
+                "仓库名：{} 格式正确（{}/{}）",
+                n,
+                self.github_user.as_deref().unwrap_or("账号"),
+                n
+            )),
+            Err(e) => pf.error(format!("仓库名：{}", e)),
+        }
+        let Some(rep) = self.report.as_ref() else {
+            pf.error("文件扫描：还没有扫描要发布的软件文件夹");
+            return pf;
+        };
+        let must_files: Vec<&FileEntry> = rep.upload.iter().filter(|f| f.must).collect();
+        if must_files.is_empty() {
+            pf.error("文件数量：「将上传」里没有文件，请回到确认清单检查");
+        }
+        const MB: u64 = 1024 * 1024;
+        let mut workflow_files = 0usize;
+        let mut unreadable = 0usize;
+        let mut too_large = 0usize;
+        let mut large_warn = 0usize;
+        let mut invalid_paths = 0usize;
+        let mut long_path_warn = 0usize;
+        let mut lfs_marker = false;
+        for f in must_files {
+            let path = rep.root.join(&f.rel);
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => {
+                    let size = m.len();
+                    pf.total_files += 1;
+                    pf.total_bytes += size;
+                    let rel_norm = f.rel.replace('\\', "/");
+                    if rel_norm.to_lowercase().starts_with(".github/workflows/") {
+                        workflow_files += 1;
+                    }
+                    // 检查仓库路径是否合法：不能以 / 开头，不能有 . / .. / 空段或控制字符，不能有 Git 不允许的字符
+                    let segments: Vec<&str> = rel_norm.split('/').collect();
+                    let bad_segment = rel_norm.starts_with('/')
+                        || segments.iter().any(|seg| {
+                            seg.is_empty()
+                                || *seg == "."
+                                || *seg == ".."
+                                || seg.chars().any(|c| {
+                                    c.is_control()
+                                        || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+                                })
+                        });
+                    let seg_too_long = segments.iter().any(|s| s.as_bytes().len() > 255);
+                    if bad_segment || seg_too_long || rel_norm.len() > 1024 {
+                        invalid_paths += 1;
+                        pf.error(format!(
+                            "文件路径：「{}」不符合 GitHub 仓库路径要求（不能以 / 开头、不能包含 .. 或非法字符，单个文件名不能超过 255 字节，完整路径不能超过 1024 字节），请改名或把它排除后再上传",
+                            f.rel
+                        ));
+                    } else if rel_norm.chars().count() > 200 {
+                        long_path_warn += 1;
+                        pf.warn(format!(
+                            "文件路径：「{}」路径较长（{} 个字符），建议减少目录层级，避免部分工具处理失败",
+                            f.rel,
+                            rel_norm.chars().count()
+                        ));
+                    }
+                    // 检测项目是否声明使用 Git LFS（.gitattributes 里的 filter=lfs 规则）
+                    if rel_norm.eq_ignore_ascii_case(".gitattributes") {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            let lower = text.to_lowercase();
+                            if lower.contains("filter=lfs")
+                                || lower.contains("diff=lfs")
+                                || lower.contains("merge=lfs")
+                            {
+                                lfs_marker = true;
+                            }
+                        }
+                    }
+                    if size > 100 * MB {
+                        too_large += 1;
+                        pf.error(format!(
+                            "文件大小：「{}」有 {}，超过 GitHub 单文件 100 MB 限制，请把它移到 Release 或使用 Git LFS",
+                            f.rel,
+                            format_size(size)
+                        ));
+                    } else if size > 50 * MB {
+                        large_warn += 1;
+                        pf.warn(format!(
+                            "文件大小：「{}」有 {}，超过 50 MB 后 GitHub 可能会提示大文件，建议放到 Release",
+                            f.rel,
+                            format_size(size)
+                        ));
+                    }
+                }
+                Ok(_) => {
+                    unreadable += 1;
+                    pf.error(format!("文件读取：「{}」不是普通文件，无法上传", f.rel));
+                }
+                Err(e) => {
+                    unreadable += 1;
+                    pf.error(format!(
+                        "文件读取：找不到或无法读取「{}」：{}。请重新扫描文件夹后再试",
+                        f.rel, e
+                    ));
+                }
+            }
+        }
+        if pf.total_files > 0 {
+            pf.ok(format!(
+                "文件数量：可读取 {} 个文件，合计 {}",
+                pf.total_files,
+                format_size(pf.total_bytes)
+            ));
+        }
+        if unreadable == 0 && pf.total_files > 0 {
+            pf.ok(format!(
+                "文件读取：{} 个文件都存在且可以读取",
+                pf.total_files
+            ));
+        }
+        if pf.total_files > 0 && too_large == 0 {
+            if large_warn == 0 {
+                pf.ok("文件大小：全部文件都没有超过 50 MB 提醒线，也没有超过 100 MB 限制");
+            } else {
+                pf.ok("文件大小：没有超过 100 MB 限制的文件（有文件超过 50 MB，见上方提醒）");
+            }
+        }
+        if pf.total_files > 0 {
+            if invalid_paths == 0 {
+                if long_path_warn == 0 {
+                    pf.ok("文件路径：全部文件路径合法，长度正常");
+                } else {
+                    pf.ok("文件路径：没有发现非法路径（有较长路径，见上方提醒）");
+                }
+            }
+            if lfs_marker {
+                pf.warn("LFS 文件：项目声明使用 Git LFS（.gitattributes 里有 lfs 规则），本软件走普通文件接口上传，不会自动走 LFS；大文件可能被 GitHub 拒绝，建议改用 Release 附件上传");
+            } else {
+                pf.ok("LFS 文件：没有检测到项目使用 Git LFS");
+            }
+        }
+        if pf.total_bytes > 1024 * MB {
+            pf.warn(format!(
+                "仓库大小：本次上传合计 {}，超过 GitHub 建议的 1 GB，上传会明显变慢",
+                format_size(pf.total_bytes)
+            ));
+        } else if pf.total_files > 0 {
+            pf.ok(format!(
+                "仓库大小：合计 {}，没有超过 GitHub 建议的 1 GB",
+                format_size(pf.total_bytes)
+            ));
+        }
+        if self.github_user.is_none() {
+            pf.error("令牌状态：还没有登录 GitHub");
+        } else if let Some(ts) = self.token_expires_at {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if ts <= now {
+                pf.error("令牌状态：GitHub 令牌已经过期，请点右上角账号退出登录，重新生成令牌后再试");
+            } else {
+                pf.ok(format!(
+                    "令牌状态：有效，过期时间 {}（北京时间）",
+                    format_unix_time_beijing(ts.max(0) as u64)
+                ));
+            }
+        } else {
+            pf.ok("令牌状态：永不过期（未设置过期时间）");
+        }
+        if let Some(sc) = &self.github_scopes {
+            if sc.trim().is_empty() {
+                pf.warn("令牌权限：GitHub 没有返回权限范围，请确认令牌有 repo 权限");
+            } else {
+                let has_repo = sc
+                    .split(',')
+                    .any(|s| s.trim().eq_ignore_ascii_case("repo"));
+                let has_public = sc
+                    .split(',')
+                    .any(|s| s.trim().eq_ignore_ascii_case("public_repo"));
+                if self.repo_private && !has_repo {
+                    pf.error(format!(
+                        "令牌权限：当前仓库是私有仓库，但令牌没有 repo 权限（当前权限：{}）。请重新生成令牌并勾选 repo",
+                        sc.trim()
+                    ));
+                } else if !self.repo_private && !has_repo && !has_public {
+                    pf.error(format!(
+                        "令牌权限：当前令牌没有创建公开仓库的权限（需要 public_repo 或 repo，当前权限：{}）。请重新生成令牌",
+                        sc.trim()
+                    ));
+                } else {
+                    pf.ok(format!(
+                        "令牌权限：当前权限 {}，可以{}",
+                        sc.trim(),
+                        if self.repo_private {
+                            "操作私有仓库"
+                        } else {
+                            "创建公开仓库"
+                        }
+                    ));
+                }
+            }
+        } else if self.github_user.is_some() {
+            pf.warn("令牌权限：细粒度令牌不返回权限列表，请确保对目标仓库有 Contents 和 Administration 读写权限");
+        }
+        if workflow_files > 0 {
+            if let Some(sc) = &self.github_scopes {
+                if !sc.trim().is_empty() {
+                    if sc.split(',').any(|s| s.trim().eq_ignore_ascii_case("workflow")) {
+                        pf.ok(format!(
+                            "工作流权限：当前令牌包含 workflow 权限，可以上传 {} 个 .github/workflows 下的文件",
+                            workflow_files
+                        ));
+                    } else {
+                        pf.error(format!(
+                            "工作流权限：包含 {} 个 .github/workflows 下的文件，经典令牌还需要勾选 workflow 权限（当前权限：{}）",
+                            workflow_files,
+                            sc.trim()
+                        ));
+                    }
+                }
+            } else {
+                pf.warn(format!(
+                    "工作流权限：包含 {} 个 .github/workflows 下的文件，请确认令牌具备 Workflows 读写权限，否则上传可能失败",
+                    workflow_files
+                ));
+            }
+        } else {
+            pf.ok("工作流文件：没有包含 .github/workflows 下的文件，不需要额外 workflow 权限");
+        }
+        // 按页面展示顺序固定排列，避免逐项显示时顺序跳动
+        let order = [
+            "仓库名：",
+            "仓库大小：",
+            "令牌状态：",
+            "令牌权限：",
+            "工作流文件：",
+            "工作流权限：",
+            "文件数量：",
+            "文件读取：",
+            "文件大小：",
+            "文件路径：",
+            "LFS 文件：",
+        ];
+        pf.items.sort_by_key(|item| {
+            order
+                .iter()
+                .position(|prefix| item.text.starts_with(prefix))
+                .unwrap_or(order.len())
+        });
+        pf
+    }
+
+    /// 第 5 步发布 Release 前检查：版本标签、仓库名、令牌、安装包附件大小和重名等
+    fn compute_release_preflight(&self) -> UploadPreflight {
+        let mut pf = UploadPreflight::default();
+        match github::validate_repo_name(&self.release_repo_name) {
+            Ok(n) => pf.ok(format!(
+                "仓库名：{} 格式正确（{}/{}）",
+                n,
+                self.github_user.as_deref().unwrap_or("账号"),
+                n
+            )),
+            Err(e) => pf.error(format!("仓库名：{}", e)),
+        }
+        match github::validate_release_tag(&self.release_tag) {
+            Ok(t) => pf.ok(format!("版本标签：{} 格式正确", t)),
+            Err(e) => pf.error(format!("版本标签：{}", e)),
+        }
+        if let Some(existing) = self
+            .release_list
+            .iter()
+            .find(|r| r.tag_name.eq_ignore_ascii_case(&self.release_tag.trim()))
+        {
+            pf.error(format!(
+                "版本标签：仓库里已经有一个使用标签「{}」的 Release（{}），同一个标签不能重复发布；请直接编辑已有 Release，或者换一个新的版本标签",
+                existing.tag_name, existing.title
+            ));
+        }
+        let target_branch = self.release_target_branch.trim();
+        if target_branch.is_empty() {
+            pf.ok("目标分支：未指定，使用仓库默认分支");
+        } else if store::normalize_branch_name(target_branch).is_none() {
+            pf.error("目标分支：分支名不合法：不能有空格或 ~ ^ : ? * [ \\ 等符号");
+        } else if !self.release_branches.is_empty()
+            && !self
+                .release_branches
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(target_branch))
+        {
+            pf.warn(format!(
+                "目标分支：「{}」不在当前读取到的仓库分支列表里，请确认这个分支已经存在，否则发布可能失败",
+                target_branch
+            ));
+        } else if !self.release_branches.is_empty() {
+            pf.ok(format!("目标分支：{}（仓库里已存在）", target_branch));
+        } else {
+            pf.ok(format!(
+                "目标分支：将使用「{}」（还没读到分支列表，无法确认是否存在）",
+                target_branch
+            ));
+        }
+        if !self.release_tag.trim().is_empty() && self.release_tags.iter().any(|t| t == self.release_tag.trim()) {
+            pf.ok("已有标签：本次使用仓库里已经存在的标签，不会新建标签");
+        }
+        if self.github_user.is_none() {
+            pf.error("令牌状态：还没有登录 GitHub");
+        } else if let Some(ts) = self.token_expires_at {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if ts <= now {
+                pf.error("令牌状态：GitHub 令牌已经过期，请点右上角账号退出登录，重新生成令牌后再试");
+            } else {
+                pf.ok(format!(
+                    "令牌状态：有效，过期时间 {}（北京时间）",
+                    format_unix_time_beijing(ts.max(0) as u64)
+                ));
+            }
+        } else {
+            pf.ok("令牌状态：永不过期（未设置过期时间）");
+        }
+        if let Some(sc) = &self.github_scopes {
+            if sc.trim().is_empty() {
+                pf.warn("令牌权限：GitHub 没有返回权限范围，请确认令牌有 repo 或 public_repo 权限");
+            } else {
+                let has_repo = sc
+                    .split(',')
+                    .any(|s| s.trim().eq_ignore_ascii_case("repo"));
+                let has_public = sc
+                    .split(',')
+                    .any(|s| s.trim().eq_ignore_ascii_case("public_repo"));
+                let cur_repo = self.release_repo_name.trim().to_lowercase();
+                let is_private = self
+                    .repos_list
+                    .iter()
+                    .find(|r| {
+                        r.full_name
+                            .split_once('/')
+                            .map(|(_, n)| n.eq_ignore_ascii_case(&cur_repo))
+                            .unwrap_or(false)
+                    })
+                    .map(|r| r.private);
+                if is_private == Some(true) && !has_repo {
+                    pf.error(format!(
+                        "令牌权限：当前仓库是私有仓库，但令牌没有 repo 权限（当前权限：{}）。请重新生成令牌并勾选 repo",
+                        sc.trim()
+                    ));
+                } else if !has_repo && !has_public {
+                    pf.error(format!(
+                        "令牌权限：当前令牌没有发布 Release 的权限（需要 repo 或 public_repo，当前权限：{}）。请重新生成令牌",
+                        sc.trim()
+                    ));
+                } else {
+                    let kind = if has_repo { "repo" } else { "public_repo" };
+                    pf.ok(format!(
+                        "令牌权限：当前权限 {}，包含发布 Release 需要的 {} 权限",
+                        sc.trim(),
+                        kind
+                    ));
+                }
+            }
+        } else if self.github_user.is_some() {
+            pf.warn("令牌权限：细粒度令牌不返回权限列表，请确保对目标仓库有 Contents 读写权限");
+        }
+        const MB: u64 = 1024 * 1024;
+        let assets = self.release_selected_assets();
+        if assets.is_empty() {
+            pf.warn("附件选择：没有勾选安装包附件，本次只会发布版本说明，不会上传安装包");
+            return pf;
+        }
+        let selected_count = assets.len();
+        let mut seen_names: HashMap<String, String> = HashMap::new();
+        let mut duplicate_count = 0usize;
+        let mut unreadable = 0usize;
+        let mut too_large = 0usize;
+        let mut large_warn = 0usize;
+        let mut empty_warn = 0usize;
+        for (label, path) in assets {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !file_name.is_empty() {
+                if let Some(prev) = seen_names.get(&file_name) {
+                    duplicate_count += 1;
+                    pf.error(format!(
+                        "附件文件名：{} 和 {} 重名；同一个 Release 里的附件不能重名，请改名或取消勾选其中一个",
+                        prev, label
+                    ));
+                } else {
+                    seen_names.insert(file_name, label.clone());
+                }
+            }
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => {
+                    let size = m.len();
+                    pf.total_files += 1;
+                    pf.total_bytes += size;
+                    if size > 2 * 1024 * MB {
+                        too_large += 1;
+                        pf.error(format!(
+                            "附件大小：「{}」有 {}，超过 GitHub Release 单附件 2 GB 限制，请拆分或换一种分发方式",
+                            label,
+                            format_size(size)
+                        ));
+                    } else if size > 500 * MB {
+                        large_warn += 1;
+                        pf.warn(format!(
+                            "附件大小：「{}」有 {}，文件较大，上传会比较慢，请保持网络稳定",
+                            label,
+                            format_size(size)
+                        ));
+                    }
+                    if size == 0 {
+                        empty_warn += 1;
+                        pf.warn(format!("附件内容：「{}」是空文件（0 字节）", label));
+                    }
+                }
+                Ok(_) => {
+                    unreadable += 1;
+                    pf.error(format!("附件读取：「{}」不是普通文件，无法上传", label));
+                }
+                Err(e) => {
+                    unreadable += 1;
+                    pf.error(format!(
+                        "附件读取：找不到或无法读取「{}」：{}。请重新选择这个文件",
+                        label, e
+                    ));
+                }
+            }
+        }
+        if unreadable == 0 {
+            pf.ok(format!(
+                "附件数量：已选择 {} 个附件，合计 {}",
+                pf.total_files,
+                format_size(pf.total_bytes)
+            ));
+            pf.ok(format!(
+                "附件读取：{} 个附件都存在且可以读取",
+                pf.total_files
+            ));
+        }
+        if duplicate_count == 0 {
+            pf.ok(format!(
+                "附件文件名：{} 个附件文件名互不重复",
+                selected_count
+            ));
+        }
+        if too_large == 0 {
+            if large_warn == 0 {
+                pf.ok("附件大小：全部附件都没有超过 500 MB 提醒线，也没有超过 GitHub 单附件 2 GB 限制");
+            } else {
+                pf.ok("附件大小：没有超过 2 GB 限制的附件（有附件超过 500 MB，见上方提醒）");
+            }
+        }
+        if pf.total_bytes > 1024 * MB {
+            pf.warn(format!(
+                "附件总量：本次附件合计 {}，超过 1 GB，上传时间会比较长",
+                format_size(pf.total_bytes)
+            ));
+        } else if empty_warn == 0 {
+            pf.ok(format!(
+                "附件总量：合计 {}，没有超过 1 GB",
+                format_size(pf.total_bytes)
+            ));
+        }
+        pf
+    }
+
     /// 第 4 步：在后台创建仓库并把清单里的文件提交上去
     fn start_publish(&mut self, ctx: &egui::Context) {
         if self.publish_busy {
@@ -2929,6 +5007,15 @@ impl App {
                 return;
             }
         };
+        let preflight = self.compute_upload_preflight();
+        self.publish_preflight = Some(preflight.clone());
+        if !preflight.errors.is_empty() {
+            self.publish_error = Some(format!(
+                "上传前检查没通过：\n{}",
+                preflight.errors.join("\n")
+            ));
+            return;
+        }
         let Some(rep) = self.report.as_ref() else {
             self.publish_error = Some("请先扫描要发布的软件文件夹。".into());
             return;
@@ -2961,6 +5048,10 @@ impl App {
         self.publish_error = None;
         self.publish_url = None;
         self.publish_full_name = None;
+        self.publish_failed_file = None;
+        self.publish_remaining_files.clear();
+        self.publish_upload_done = 0;
+        self.publish_upload_total = 0;
         self.publish_status = "正在准备发布…".into();
         let cancel = Arc::new(AtomicBool::new(false));
         self.publish_cancel = Some(cancel.clone());
@@ -2968,27 +5059,81 @@ impl App {
         let tx = self.publish_tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let res = (|| -> Result<(String, String), String> {
-                let _ = tx.send(PublishMsg::Progress("正在检查仓库名…".into()));
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(PublishMsg::Cancelled(
-                        "已取消上传：还没有创建仓库，没有改动你的 GitHub 账号。".into(),
-                    ));
-                    return Ok((String::new(), String::new()));
-                }
-                let repo = github::create_repo_with_branch(
-                    &token,
-                    &user,
-                    &name,
-                    private,
-                    &desc,
-                    Some(desired_branch.as_str()),
-                )?;
+            let res = (|| -> Result<(String, String, Vec<String>), String> {
+                let _ = tx.send(PublishMsg::Progress("正在检查仓库名和上传进度…".into()));
+                let target_full = format!("{}/{}", user, name);
+                let mut resumed = false;
+                let repo = if github::load_upload_checkpoint_repo(&root, &target_full).is_some() {
+                    let _ = tx.send(PublishMsg::Progress(format!(
+                        "发现上次未完成的上传，正在检查仓库「{}」…",
+                        target_full
+                    )));
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(PublishMsg::Cancelled(
+                            "已取消上传：还没有改动你的 GitHub 账号。".into(),
+                        ));
+                        return Ok((String::new(), String::new(), Vec::new()));
+                    }
+                    match github::get_repo_info(&token, &target_full)? {
+                        Some(info) => {
+                            resumed = true;
+                            let _ = tx.send(PublishMsg::Progress(format!(
+                                "将继续上次的上传：仓库「{}」已经创建，已上传的文件会自动跳过。",
+                                info.full_name
+                            )));
+                            info
+                        }
+                        None => {
+                            github::remove_upload_checkpoint();
+                            let _ = tx.send(PublishMsg::Progress(
+                                "上次的仓库已经不存在，将重新创建仓库…".into(),
+                            ));
+                            if cancel.load(Ordering::Relaxed) {
+                                let _ = tx.send(PublishMsg::Cancelled(
+                                    "已取消上传：还没有创建仓库，没有改动你的 GitHub 账号。".into(),
+                                ));
+                                return Ok((String::new(), String::new(), Vec::new()));
+                            }
+                            github::create_repo_with_branch(
+                                &token,
+                                &user,
+                                &name,
+                                private,
+                                &desc,
+                                Some(desired_branch.as_str()),
+                            )?
+                        }
+                    }
+                } else {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(PublishMsg::Cancelled(
+                            "已取消上传：还没有创建仓库，没有改动你的 GitHub 账号。".into(),
+                        ));
+                        return Ok((String::new(), String::new(), Vec::new()));
+                    }
+                    github::create_repo_with_branch(
+                        &token,
+                        &user,
+                        &name,
+                        private,
+                        &desc,
+                        Some(desired_branch.as_str()),
+                    )?
+                };
                 let total_files = rels.len() + if extra_gi.is_some() { 1 } else { 0 };
-                let _ = tx.send(PublishMsg::Progress(format!(
-                    "仓库「{}」已创建，开始上传 {} 个文件…",
-                    repo.full_name, total_files
-                )));
+                if !resumed {
+                    // 仓库一创建成功就写好断点记录，避免恰好在这里取消后下次无法接着传
+                    github::init_upload_checkpoint(
+                        &root,
+                        &repo.full_name,
+                        &repo.html_url,
+                        &repo.default_branch,
+                    );
+                    let _ = tx.send(PublishMsg::Progress(format!(
+                        "仓库「{}」已创建，开始上传 {} 个文件…",
+                        repo.full_name, total_files
+                    )));
+                }
                 let ptx = tx.clone();
                 let upload_res = github::upload_project_files(
                     &token,
@@ -3007,25 +5152,65 @@ impl App {
                     Ok(()) => {}
                     Err(e) if e == github::CANCELLED_ERROR => {
                         let _ = tx.send(PublishMsg::Cancelled(format!(
-                            "已取消上传。仓库「{}」已经创建，但源码没有完整提交；可以到 GitHub 删除这个仓库后重新上传，或换一个仓库名再试。",
+                            "已取消上传。仓库「{}」已经创建，已上传的文件进度会保留；再次点击「创建仓库并上传」可以从断点继续。",
                             repo.full_name
                         )));
-                        return Ok((String::new(), String::new()));
+                        return Ok((String::new(), String::new(), Vec::new()));
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        let failed_file = rels
+                            .iter()
+                            .find(|r| e.contains(r.as_str()))
+                            .cloned()
+                            .or_else(|| {
+                                if extra_gi.is_some() && e.contains(".gitignore") {
+                                    Some(".gitignore".to_string())
+                                } else {
+                                    None
+                                }
+                            });
+                        let uploaded_paths =
+                            github::upload_checkpoint_paths(&root, &repo.full_name);
+                        let mut remaining_files: Vec<String> = rels
+                            .iter()
+                            .filter(|r| !uploaded_paths.contains(*r))
+                            .cloned()
+                            .collect();
+                        if extra_gi.is_some() && !uploaded_paths.contains(".gitignore") {
+                            remaining_files.push(".gitignore".to_string());
+                        }
+                        let done = total_files.saturating_sub(remaining_files.len());
+                        let failed_file = failed_file.or_else(|| remaining_files.first().cloned());
+                        let tail = if e.contains("进度会保留") || e.contains("断点") {
+                            e
+                        } else {
+                            format!(
+                                "{}\n已上传的文件进度会保留，再次点击「创建仓库并上传」可以从断点继续。",
+                                e
+                            )
+                        };
+                        let _ = tx.send(PublishMsg::UploadFailed {
+                            message: tail,
+                            failed_file,
+                            remaining_files,
+                            done,
+                            total: total_files,
+                        });
+                        return Ok((String::new(), String::new(), Vec::new()));
+                    }
                 }
                 // 记住这个文件夹上传到了哪个仓库，下次打开软件可以直接去第 5 步发 Release
                 store::save_repo(&root, &repo.full_name, &repo.html_url, &repo.default_branch);
                 // 刚写入仓库识别文件的文件夹也记进第 1 步历史记录
                 store::record_folder_history_with_limit(&root, history_limit);
-                Ok((repo.full_name, repo.html_url))
+                Ok((repo.full_name, repo.html_url, Vec::new()))
             })();
             match res {
-                Ok((full, url)) if !full.is_empty() => {
-                    let _ = tx.send(PublishMsg::Done(Ok((full, url))));
+                Ok((full, url, extra)) if !full.is_empty() => {
+                    let _ = tx.send(PublishMsg::Done(Ok((full, url, extra))));
                 }
                 Ok(_) => {
-                    // 取消消息已经在上面发过
+                    // 取消/失败消息已经在上面发过
                 }
                 Err(e) => {
                     let _ = tx.send(PublishMsg::Done(Err(e)));
@@ -3569,6 +5754,10 @@ impl App {
         if notice_expired("import_notice", import_text.as_deref(), now, &mut map) {
             self.import_notice = None;
         }
+        check_notice!("release_manage_notice" => release_manage_notice);
+        check_notice!("release_manage_error" => release_manage_error);
+        check_notice!("repo_settings_notice" => repo_settings_notice);
+        check_notice!("repo_settings_error" => repo_settings_error);
         // 只要还有提示在显示，就在到期时自动刷新界面，不需要移动鼠标
         let next = map.values().map(|(_, until)| *until).min();
         self.notice_deadlines = map;
@@ -4040,6 +6229,7 @@ impl App {
             github::clear_auth();
             self.github_user = None;
             self.github_scopes = None;
+            self.token_expires_at = None;
             self.token_input.clear();
             self.show_token = false;
             self.login_error = None;
@@ -4060,6 +6250,10 @@ impl App {
         let mut do_publish = false;
         let mut open_url: Option<String> = None;
         let mut cancel_publish = false;
+        if self.publish_preflight.is_none() && self.publish_url.is_none() {
+            let pf = self.compute_upload_preflight();
+            self.publish_preflight = Some(pf);
+        }
 
         let Some(user) = self.github_user.clone() else {
             card().show(ui, |ui| {
@@ -4241,6 +6435,57 @@ impl App {
                 return;
             }
 
+            if let Some(pf) = &self.publish_preflight {
+                let (bg, border, color, title) = if !pf.errors.is_empty() {
+                    (
+                        RED_SOFT,
+                        RED_BORDER,
+                        RED,
+                        format!("上传前检查：发现 {} 个问题，需要先处理", pf.errors.len()),
+                    )
+                } else if !pf.warnings.is_empty() {
+                    (
+                        AMBER_SOFT,
+                        AMBER_BORDER,
+                        AMBER,
+                        format!("上传前检查：有 {} 条提醒", pf.warnings.len()),
+                    )
+                } else {
+                    (
+                        GREEN_SOFT,
+                        GREEN_BORDER,
+                        GREEN_STRONG,
+                        "上传前检查通过".to_string(),
+                    )
+                };
+                notice_frame(bg, border).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(title).size(13.5).strong().color(color));
+                    ui.label(
+                        RichText::new(format!(
+                            "共 {} 个文件 · 合计 {}",
+                            pf.total_files,
+                            format_size(pf.total_bytes)
+                        ))
+                        .size(12.0)
+                        .color(TEXT_SUB),
+                    );
+                    for item in &pf.items {
+                        let (prefix, item_color) = match item.level {
+                            PreflightLevel::Ok => ("✓ ", GREEN_STRONG),
+                            PreflightLevel::Warn => ("提醒：", AMBER),
+                            PreflightLevel::Error => ("✗ ", RED),
+                        };
+                        ui.label(
+                            RichText::new(format!("{}{}", prefix, item.text))
+                                .size(12.0)
+                                .color(item_color),
+                        );
+                    }
+                });
+                ui.add_space(8.0);
+            }
+
             ui.add_space(10.0);
             field_label(ui, "仓库名");
             ui.add_space(3.0);
@@ -4289,7 +6534,71 @@ impl App {
             if let Some(err) = &self.publish_error {
                 notice_frame(RED_SOFT, RED_BORDER).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(err).size(13.5).color(RED));
+                    ui.label(RichText::new(err).size(13.0).color(RED));
+                    if self.publish_failed_file.is_some() || self.publish_upload_total > 0 {
+                        ui.add_space(5.0);
+                        if let Some(failed) = &self.publish_failed_file {
+                            ui.label(
+                                RichText::new(format!("失败的单个文件：{}", failed))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(RED),
+                            );
+                        }
+                        if !self.publish_remaining_files.is_empty() {
+                            ui.label(
+                                RichText::new("失败/未上传文件清单：")
+                                    .size(12.2)
+                                    .strong()
+                                    .color(TEXT_MAIN),
+                            );
+                            for p in self.publish_remaining_files.iter().take(8) {
+                                ui.label(
+                                    RichText::new(format!("  · {}", p))
+                                        .size(12.0)
+                                        .color(TEXT_SUB),
+                                );
+                            }
+                            if self.publish_remaining_files.len() > 8 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "  ……还有 {} 个未上传的文件没有全部列出",
+                                        self.publish_remaining_files.len() - 8
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            }
+                        }
+                        if self.publish_upload_total > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "已上传并保留：{}／{} 个文件；还有 {} 个没传成功（包含失败的那个和后面排队的）。",
+                                    self.publish_upload_done,
+                                    self.publish_upload_total,
+                                    self.publish_upload_total.saturating_sub(self.publish_upload_done)
+                                ))
+                                .size(12.2)
+                                .color(TEXT_SUB),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .add_enabled(
+                                !self.publish_busy && !self.repo_name.trim().is_empty(),
+                                primary_button(
+                                    &format!(
+                                        "只重试失败文件（跳过已上传的 {} 个）",
+                                        self.publish_upload_done
+                                    ),
+                                    270.0,
+                                ),
+                            )
+                            .clicked()
+                        {
+                            do_publish = true;
+                        }
+                    }
                 });
                 ui.add_space(8.0);
             }
@@ -4331,6 +6640,10 @@ impl App {
         let mut cancel_release = false;
         let mut check_dups = false;
         let mut repo_edited = false;
+        let mut refresh_releases = false;
+        let mut edit_release_req: Option<github::ReleaseRecord> = None;
+        let mut delete_release_req: Option<github::ReleaseRecord> = None;
+        let mut refresh_refs = false;
 
         let Some(user) = self.github_user.clone() else {
             card().show(ui, |ui| {
@@ -4374,7 +6687,11 @@ impl App {
                 notice_frame(GREEN_SOFT, GREEN_BORDER).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new("✓ Release 发布成功！别人已经可以在 GitHub 下载了")
+                        RichText::new(if self.release_created_draft {
+                            "✓ Release 已创建并保存为草稿（别人暂时看不到，可在 GitHub 网页或下方列表里再发布）"
+                        } else {
+                            "✓ Release 发布成功！别人已经可以在 GitHub 下载了"
+                        })
                             .size(16.0)
                             .strong()
                             .color(GREEN_STRONG),
@@ -4403,6 +6720,19 @@ impl App {
                     if ui.add(primary_button("打开发布页面", 152.0)).clicked() {
                         open_url = Some(url.clone());
                     }
+                    if !self.release_verify.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("附件校验结果（文件名、大小、SHA-256）：")
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_MAIN),
+                        );
+                        for line in &self.release_verify {
+                            let color = if line.starts_with("✗") { RED } else { GREEN_STRONG };
+                            ui.label(RichText::new(line).size(12.2).color(color));
+                        }
+                    }
                 });
                 ui.add_space(10.0);
                 ui.label(
@@ -4419,6 +6749,14 @@ impl App {
 
         // 进入第 5 步（或换了仓库）后，自动读一次上次 Release 的标题来填发布标题
         self.maybe_start_auto_title_fetch(ctx);
+        // 进入第 5 步后自动读取仓库的分支和已有标签（用于选择目标分支/已有标签），失败时只提示不阻塞发布
+        if let Ok(repo_now) = github::validate_repo_name(&self.release_repo_name) {
+            let full_now = format!("{}/{}", user, repo_now);
+            if self.release_refs_for != full_now && !self.release_refs_loading {
+                self.start_fetch_release_refs(ctx);
+            }
+        }
+        let release_preflight = self.compute_release_preflight();
 
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -4564,6 +6902,7 @@ impl App {
                         }
                         self.release_repo_name = n;
                         self.auto_title_fetch_wanted = true;
+                        repo_edited = true;
                     }
                 }
                 if self.repos_loading {
@@ -4646,6 +6985,121 @@ impl App {
                 ui.label(RichText::new(format!("读取最新 Release 失败：{}", err)).size(12.0).color(RED));
             }
 
+            // 已有标签选择：可以直接用仓库里已有的标签发布 Release，也可以在上面填新版本号
+            let existing_tags = self.release_tags.clone();
+            let existing_branches = self.release_branches.clone();
+            let mut picked_tag: Option<String> = None;
+            let mut picked_branch: Option<String> = None;
+            if !existing_tags.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("仓库已有标签：")
+                            .size(12.5)
+                            .color(TEXT_SUB),
+                    );
+                    let selected_tag_text = if self
+                        .release_tag
+                        .trim()
+                        .len() > 0
+                        && existing_tags.iter().any(|t| t == self.release_tag.trim())
+                    {
+                        format!("使用已有标签：{}", self.release_tag.trim())
+                    } else {
+                        format!("从 {} 个已有标签中选择（也可以直接输入新版本号）", existing_tags.len())
+                    };
+                    egui::ComboBox::from_id_salt("release_existing_tag_pick")
+                        .selected_text(selected_tag_text)
+                        .width(300.0)
+                        .show_ui(ui, |ui| {
+                            for t in &existing_tags {
+                                if ui
+                                    .selectable_label(self.release_tag.trim() == t.as_str(), t)
+                                    .clicked()
+                                {
+                                    picked_tag = Some(t.clone());
+                                }
+                            }
+                        });
+                });
+            }
+
+            ui.add_space(10.0);
+            field_label(ui, "目标分支（选填，留空使用仓库默认分支）");
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                let branch_text = if self.release_target_branch.trim().is_empty() {
+                    "仓库默认分支（推荐）".to_string()
+                } else {
+                    self.release_target_branch.trim().to_string()
+                };
+                egui::ComboBox::from_id_salt("release_target_branch_pick")
+                    .selected_text(branch_text)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                self.release_target_branch.trim().is_empty(),
+                                "仓库默认分支（推荐）",
+                            )
+                            .clicked()
+                        {
+                            picked_branch = Some(String::new());
+                        }
+                        for b in &existing_branches {
+                            if ui
+                                .selectable_label(
+                                    self.release_target_branch.trim() == b.as_str(),
+                                    b,
+                                )
+                                .clicked()
+                            {
+                                picked_branch = Some(b.clone());
+                            }
+                        }
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.release_target_branch)
+                        .hint_text("留空 = 默认分支，也可手动填分支名")
+                        .desired_width(230.0)
+                        .align(egui::Align2::LEFT_CENTER),
+                );
+                if self.release_refs_loading {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("正在读取分支和标签…")
+                            .size(12.0)
+                            .color(TEXT_SUB),
+                    );
+                } else {
+                    if ui.add(ghost_button("刷新分支/标签", 128.0)).clicked() {
+                        refresh_refs = true;
+                    }
+                }
+            });
+            if let Some(t) = picked_tag {
+                self.release_tag = t;
+            }
+            if let Some(b) = picked_branch {
+                self.release_target_branch = b;
+            }
+            if let Some(err) = &self.release_refs_error {
+                ui.label(
+                    RichText::new(format!(
+                        "读取分支/标签失败：{}（不影响发布：可以手动填分支名，或不填使用默认分支）",
+                        err
+                    ))
+                    .size(12.0)
+                    .color(AMBER),
+                );
+            } else {
+                ui.label(
+                    RichText::new("目标分支决定 Release 页「Source code」源码压缩包从哪个分支生成；如果使用已有标签，标签已经指向某个提交时以标签为准。")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+            }
+
             ui.add_space(10.0);
             field_label(ui, "发布标题（选填）");
             ui.add_space(3.0);
@@ -4662,15 +7116,34 @@ impl App {
             );
 
             ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.release_prerelease, "标记为预发布（Beta）");
+                ui.label(
+                    RichText::new("GitHub 会显示 Pre-release 标记，普通用户不会把它当成正式版。")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.release_draft, "先保存为草稿（暂不公开）");
+                ui.label(
+                    RichText::new("勾选后只有你自己能在 GitHub 看到，之后可以到下方「已有 Release」或网页里编辑并发布。")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+            });
+
+            ui.add_space(10.0);
             field_label(ui, "更新说明（选填，会显示在下载页面）");
             ui.add_space(3.0);
             egui::ScrollArea::vertical()
                 .id_salt("release_notes_scroll")
-                .max_height(86.0)
+                .min_scrolled_height(120.0)
+                .max_height(160.0)
                 .show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut self.release_notes)
-                            .desired_rows(3)
+                            .desired_rows(5)
                             .desired_width(f32::INFINITY)
                             .hint_text("写下这一版更新了什么；会自动从更新日志里带出来，也可以自己改。"),
                     );
@@ -4854,7 +7327,83 @@ impl App {
                         );
                     });
                 }
+                if !self.release_dup_latest_lines.is_empty() {
+                    ui.add_space(5.0);
+                    notice_frame(SOFT_BG, CARD_BORDER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("与上次 Release 对比（文件名 / 大小 / SHA-256）：")
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_MAIN),
+                        );
+                        for line in &self.release_dup_latest_lines {
+                            ui.label(
+                                RichText::new(line)
+                                    .size(12.2)
+                                    .color(TEXT_SUB),
+                            );
+                        }
+                    });
+                }
             }
+
+            let (pf_bg, pf_border, pf_color, pf_title) = if !release_preflight.errors.is_empty() {
+                (
+                    RED_SOFT,
+                    RED_BORDER,
+                    RED,
+                    format!(
+                        "上传前检查：发现 {} 个问题，需要先处理",
+                        release_preflight.errors.len()
+                    ),
+                )
+            } else if !release_preflight.warnings.is_empty() {
+                (
+                    AMBER_SOFT,
+                    AMBER_BORDER,
+                    AMBER,
+                    format!("上传前检查：有 {} 条提醒", release_preflight.warnings.len()),
+                )
+            } else {
+                (
+                    GREEN_SOFT,
+                    GREEN_BORDER,
+                    GREEN_STRONG,
+                    "上传前检查通过".to_string(),
+                )
+            };
+            ui.add_space(8.0);
+            notice_frame(pf_bg, pf_border).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(pf_title)
+                        .size(13.5)
+                        .strong()
+                        .color(pf_color),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "共 {} 个附件 · 合计 {}",
+                        release_preflight.total_files,
+                        format_size(release_preflight.total_bytes)
+                    ))
+                    .size(12.0)
+                    .color(TEXT_SUB),
+                );
+                for item in &release_preflight.items {
+                    let (prefix, item_color) = match item.level {
+                        PreflightLevel::Ok => ("✓ ", GREEN_STRONG),
+                        PreflightLevel::Warn => ("提醒：", AMBER),
+                        PreflightLevel::Error => ("✗ ", RED),
+                    };
+                    ui.label(
+                        RichText::new(format!("{}{}", prefix, item.text))
+                            .size(12.0)
+                            .color(item_color),
+                    );
+                }
+            });
 
             if self.release_busy {
                 ui.add_space(10.0);
@@ -4913,8 +7462,223 @@ impl App {
             }
         });
 
+        // 「已有 Release」管理区：查看、编辑或删除当前仓库里已经发布过的版本
+        ui.add_space(10.0);
+        let manage_list = self.release_list.clone();
+        let manage_loading = self.release_list_loading;
+        let manage_busy = self.release_manage_busy;
+        let manage_error = self.release_manage_error.clone();
+        let manage_notice = self.release_manage_notice.clone();
+        let manage_repo_ok = github::validate_repo_name(&self.release_repo_name).is_ok();
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("已有 Release（可编辑或删除）")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_MAIN),
+                );
+                if ui
+                    .add_enabled(!manage_loading, ghost_button("刷新列表", 110.0))
+                    .clicked()
+                {
+                    refresh_releases = true;
+                }
+                if manage_loading {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("正在读取 Release 列表…")
+                            .size(12.0)
+                            .color(TEXT_SUB),
+                    );
+                }
+            });
+            ui.label(
+                RichText::new("这里列出当前仓库已经创建的 Release。可以修改标题和更新说明、切换预发布/草稿状态，也可以删除旧版本（删除后不能恢复）。")
+                    .size(12.5)
+                    .color(TEXT_SUB),
+            );
+            ui.add_space(6.0);
+            if manage_busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("正在处理已有 Release 操作，请稍候……")
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_MAIN),
+                    );
+                });
+            }
+            if let Some(err) = &manage_error {
+                notice_frame(RED_SOFT, RED_BORDER).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(err).size(12.5).color(RED));
+                });
+            }
+            if let Some(msg) = &manage_notice {
+                notice_frame(GREEN_SOFT, GREEN_BORDER).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(msg).size(12.5).color(GREEN_STRONG));
+                });
+            }
+            if !manage_repo_ok {
+                ui.label(
+                    RichText::new("先在上面填写或选择一个正确的仓库名，这里会列出仓库里已有的 Release。")
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
+            } else if manage_loading && manage_list.is_empty() {
+                ui.label(
+                    RichText::new("正在读取，请稍等……")
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
+            } else if !manage_loading && manage_error.is_none() && manage_list.is_empty() {
+                ui.label(
+                    RichText::new("这个仓库还没有发布过 Release。填好上面的发布信息，点下面的按钮就可以发布第一版。")
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
+            } else if !manage_list.is_empty() {
+                egui::ScrollArea::vertical()
+                    .id_salt("release_manage_list_scroll")
+                    .min_scrolled_height(280.0)
+                    .max_height(380.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for r in &manage_list {
+                            egui::Frame::new()
+                                .fill(SOFT_BG)
+                                .stroke(egui::Stroke::new(1.0, CARD_BORDER))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}  ·  {}", r.title, r.tag_name))
+                                                .size(13.5)
+                                                .strong()
+                                                .color(TEXT_MAIN),
+                                        );
+                                        if r.draft {
+                                            ui.label(
+                                                RichText::new("草稿")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(AMBER),
+                                            );
+                                        }
+                                        if r.prerelease {
+                                            ui.label(
+                                                RichText::new("预发布")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(ACCENT),
+                                            );
+                                        }
+                                    });
+                                    let assets_size: u64 = r.assets.iter().map(|a| a.size).sum();
+                                    let date = r
+                                        .created_at
+                                        .get(0..10)
+                                        .unwrap_or(r.created_at.as_str());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "附件 {} 个（{}）{}",
+                                            r.assets.len(),
+                                            format_size(assets_size),
+                                            if date.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!("  ·  {}", date)
+                                            }
+                                        ))
+                                        .size(12.0)
+                                        .color(TEXT_SUB),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !manage_busy && r.id != 0,
+                                                ghost_button("编辑", 74.0),
+                                            )
+                                            .clicked()
+                                        {
+                                            edit_release_req = Some(r.clone());
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !manage_busy && r.id != 0,
+                                                ghost_button("删除", 74.0),
+                                            )
+                                            .clicked()
+                                        {
+                                            delete_release_req = Some(r.clone());
+                                        }
+                                        if !r.html_url.trim().is_empty()
+                                            && ui
+                                                .add(ghost_button("在浏览器打开", 132.0))
+                                                .clicked()
+                                        {
+                                            github::open_in_browser(r.html_url.trim());
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+            }
+        });
+
+        if let Some(r) = edit_release_req {
+            self.release_edit_target = Some(r.clone());
+            self.release_edit_title = r.title.clone();
+            self.release_edit_notes = r.body.clone();
+            self.release_edit_prerelease = r.prerelease;
+            self.release_edit_draft = r.draft;
+            self.release_edit_new_assets.clear();
+            self.release_manage_error = None;
+            self.release_manage_notice = None;
+            self.release_edit_open = true;
+        }
+        if let Some(r) = delete_release_req {
+            self.release_delete_target = Some(r);
+            self.release_delete_tag = false;
+            self.release_manage_error = None;
+        }
+        if refresh_releases {
+            self.start_fetch_releases(ctx);
+        }
+
         if repo_edited {
             self.auto_title_fetch_wanted = true;
+            self.release_list.clear();
+            self.release_list_loading = false;
+            self.release_manage_error = None;
+            self.release_manage_notice = None;
+            self.release_edit_open = false;
+            self.release_delete_target = None;
+            self.release_branches.clear();
+            self.release_tags.clear();
+            self.release_refs_for.clear();
+            self.release_refs_error = None;
+            self.release_target_branch.clear();
+            self.release_verify.clear();
+            self.release_dup_sig = None;
+            self.release_dup_auto_sig = None;
+            self.release_dup_note = None;
+            self.release_dup_error = None;
+            self.release_dup_matches.clear();
+            self.release_dup_latest_lines.clear();
+            self.start_fetch_releases(ctx);
+        }
+        if refresh_refs {
+            self.release_refs_for.clear();
+            self.start_fetch_release_refs(ctx);
         }
         if cancel_release {
             if let Some(c) = &self.release_cancel {
@@ -4953,6 +7717,19 @@ impl App {
         if check_dups {
             self.start_check_release_duplicates(ctx);
         }
+        // 勾选附件后自动做一次「与上次 Release 对比」：文件名、大小、SHA-256 是否变化
+        if !self.release_busy && !self.release_dup_busy {
+            let assets_now = self.release_selected_assets();
+            if !assets_now.is_empty() {
+                let sig_now = self.release_dup_signature(&user, &assets_now);
+                if self.release_dup_sig.as_deref() != Some(sig_now.as_str())
+                    && self.release_dup_auto_sig.as_deref() != Some(sig_now.as_str())
+                {
+                    self.release_dup_auto_sig = Some(sig_now);
+                    self.start_check_release_duplicates(ctx);
+                }
+            }
+        }
         if let Some(u) = open_url {
             github::open_in_browser(&u);
         }
@@ -4962,6 +7739,7 @@ impl App {
     fn draw_repo_edit_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut refresh_repos = false;
         let mut do_load_dir = false;
+        let mut manual_refresh_dir = false;
         let mut open_file: Option<String> = None;
         let mut do_save = false;
         let mut do_delete: Option<(String, String)> = None;
@@ -4981,6 +7759,8 @@ impl App {
         let mut confirm_delete_missing_clicked = false;
         let mut cancel_delete_missing_clicked = false;
         let mut scan_compare_clicked = false;
+        let mut open_repo_settings = false;
+        let mut show_diff_req: Option<String> = None;
 
         let Some(user) = self.github_user.clone() else {
             card().show(ui, |ui| {
@@ -5117,6 +7897,14 @@ impl App {
         let status = self.edit_status.clone();
         let dir_loaded = self.edit_dir_loaded;
         let compare_view = self.edit_compare.clone();
+
+        if let Some(msg) = self.repo_settings_notice.clone() {
+            notice_frame(GREEN_SOFT, GREEN_BORDER).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(msg).size(13.0).color(GREEN_STRONG));
+            });
+            ui.add_space(6.0);
+        }
 
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -5291,6 +8079,13 @@ impl App {
                         .strong()
                         .color(TEXT_MAIN),
                 );
+                if ui
+                    .add_enabled(!working, ghost_button("仓库设置…", 120.0))
+                    .on_hover_text("修改这个仓库的名称、简介、公开/私有，或者删除整个仓库")
+                    .clicked()
+                {
+                    open_repo_settings = true;
+                }
                 let shown_path = if path_now.trim().is_empty() {
                     "仓库根目录".to_string()
                 } else {
@@ -5322,8 +8117,10 @@ impl App {
                 }
                 if ui
                     .add_enabled(!working, ghost_button("刷新文件列表", 122.0))
+                    .on_hover_text("重新读取当前文件夹，并清掉当前仓库的时间缓存、重新读取最后修改时间")
                     .clicked()
                 {
+                    manual_refresh_dir = true;
                     do_load_dir = true;
                 }
                 let can_compare = !working
@@ -5416,6 +8213,28 @@ impl App {
                             .size(12.0)
                             .color(TEXT_MUTED),
                     );
+                    let sample: Vec<String> = retry
+                        .remaining
+                        .iter()
+                        .take(5)
+                        .map(|t| t.target.clone())
+                        .collect();
+                    if !sample.is_empty() {
+                        let more = retry.remaining.len().saturating_sub(sample.len());
+                        ui.label(
+                            RichText::new(format!(
+                                "失败/未上传文件清单：{}{}",
+                                sample.join("、"),
+                                if more > 0 {
+                                    format!(" 等 {} 个", retry.remaining.len())
+                                } else {
+                                    String::new()
+                                }
+                            ))
+                            .size(12.0)
+                            .color(TEXT_SUB),
+                        );
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -5444,6 +8263,16 @@ impl App {
                         RichText::new(note).size(13.0).strong().color(GREEN_STRONG),
                     );
                 });
+            }
+            if let Some(log) = &self.edit_delete_log {
+                ui.label(
+                    RichText::new(format!(
+                        "删除前已自动导出操作记录：{}",
+                        log.display()
+                    ))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+                );
             }
             if let Some(note) = &self.edit_cancelled_note {
                 ui.add_space(8.0);
@@ -5487,6 +8316,7 @@ impl App {
                 let total_updates = cmp.updated_files.len();
                 let total_new = cmp.new_files.len();
                 let total_missing = cmp.missing_files.len();
+                let mut replace_selected = self.edit_replace_selected.clone();
                 let current_file_count = self
                     .edit_entries
                     .iter()
@@ -5501,6 +8331,23 @@ impl App {
                         e.is_dir && cmp.updated_dirs.contains_key(&e.path.to_lowercase())
                     })
                     .count();
+                // 批量同步概况：需上传（本地更新 + 本地新增）、已相同（内容没变，跳过上传）、本地已删除
+                let same_count = cmp
+                    .repo_paths
+                    .len()
+                    .saturating_sub(total_updates + total_missing);
+                let need_upload = total_updates + total_new;
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "批量同步概况：需上传 {} 个（本地更新 {} + 本地新增 {}） · 已相同 {} 个（不会重复上传） · 已删除 {} 个（本地已删除，仓库里还有）",
+                            need_upload, total_updates, total_new, same_count, total_missing
+                        ))
+                        .size(12.5)
+                        .color(TEXT_SUB),
+                    );
+                });
                 if total_updates > 0 {
                     ui.add_space(8.0);
                     notice_frame(AMBER_SOFT, AMBER_BORDER).show(ui, |ui| {
@@ -5534,28 +8381,137 @@ impl App {
                             );
                         }
                         ui.add_space(4.0);
+                        let selected_count = cmp
+                            .updated_files
+                            .keys()
+                            .filter(|k| replace_selected.contains(*k))
+                            .count();
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(
                                     !working && !self.edit_working,
                                     primary_button(
-                                        &format!("一键替换全部本地新文件（{} 个）", total_updates),
-                                        270.0,
+                                        &format!(
+                                            "批量替换本地新文件…（已选 {}／{} 个）",
+                                            selected_count, total_updates
+                                        ),
+                                        310.0,
                                     ),
                                 )
                                 .on_hover_text(
-                                    "把整个仓库里所有标了「本地有更新」的文件（包括所有子文件夹里的）一起上传到 GitHub，替换掉仓库里的旧文件；会合并为一次提交",
+                                    "先展开完整文件清单，逐个勾选要替换的文件、查看具体改了哪些行，再确认替换；会合并为一次提交",
                                 )
                                 .clicked()
                             {
-                                replace_updates_clicked = true;
+                                self.edit_replace_panel_open = !self.edit_replace_panel_open;
                             }
                             ui.label(
-                                RichText::new("点击后直接用本地新文件覆盖仓库里的旧文件，所有子文件夹里的更新也会一起替换。")
+                                RichText::new("批量替换前可以先看完整清单和每个文件的具体差异，不勾选的文件不会被替换。")
                                     .size(12.0)
                                     .color(TEXT_SUB),
                             );
                         });
+                        if self.edit_replace_panel_open {
+                            let mut updates: Vec<&LocalUpdateInfo> =
+                                cmp.updated_files.values().collect();
+                            updates.sort_by(|a, b| {
+                                a.target.to_lowercase().cmp(&b.target.to_lowercase())
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("全选").clicked() {
+                                    for up in &updates {
+                                        replace_selected.insert(up.target.to_lowercase());
+                                    }
+                                }
+                                if ui.small_button("全不选").clicked() {
+                                    replace_selected.clear();
+                                }
+                                if ui.small_button("反选").clicked() {
+                                    for up in &updates {
+                                        let k = up.target.to_lowercase();
+                                        if replace_selected.contains(&k) {
+                                            replace_selected.remove(&k);
+                                        } else {
+                                            replace_selected.insert(k);
+                                        }
+                                    }
+                                }
+                                let picked = updates
+                                    .iter()
+                                    .filter(|up| replace_selected.contains(&up.target.to_lowercase()))
+                                    .count();
+                                ui.label(
+                                    RichText::new(format!("已勾选 {}／{} 个", picked, updates.len()))
+                                        .size(12.0)
+                                        .color(TEXT_SUB),
+                                );
+                            });
+                            let row_h = ui.spacing().interact_size.y.max(18.0)
+                                + ui.spacing().item_spacing.y;
+                            let list_h = row_h * (updates.len().min(6) as f32);
+                            egui::ScrollArea::vertical()
+                                .id_salt("repo_edit_replace_files_scroll")
+                                .max_height(list_h.max(40.0))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for up in &updates {
+                                        let key = up.target.to_lowercase();
+                                        let mut checked = replace_selected.contains(&key);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .checkbox(
+                                                    &mut checked,
+                                                    RichText::new(&up.target)
+                                                        .size(12.5)
+                                                        .color(TEXT_MAIN),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "本地修改时间：{}\n仓库里最后提交时间：{}",
+                                                    format_unix_time_beijing(up.local_mtime),
+                                                    format_unix_time_beijing(up.repo_mtime)
+                                                ))
+                                                .changed()
+                                            {
+                                                if checked {
+                                                    replace_selected.insert(key);
+                                                } else {
+                                                    replace_selected.remove(&key);
+                                                }
+                                            }
+                                            if mini_btn(ui, "看差异", ACCENT, ACCENT_BORDER).clicked() {
+                                                show_diff_req = Some(up.target.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                            let picked = updates
+                                .iter()
+                                .filter(|up| replace_selected.contains(&up.target.to_lowercase()))
+                                .count();
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !working && !self.edit_working && picked > 0,
+                                        primary_button(
+                                            &format!("确认替换选中的文件（{} 个）", picked),
+                                            230.0,
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    replace_updates_clicked = true;
+                                }
+                                if ui.add(ghost_button("收起清单", 104.0)).clicked() {
+                                    self.edit_replace_panel_open = false;
+                                }
+                            });
+                        }
+                        if replace_selected != self.edit_replace_selected {
+                            self.edit_replace_selected = replace_selected;
+                        }
                     });
                 } else if cmp.errors > 0 {
                     ui.add_space(8.0);
@@ -5604,6 +8560,16 @@ impl App {
                             }
                             if ui.small_button("全不选").clicked() {
                                 new_selected.clear();
+                            }
+                            if ui.small_button("反选").clicked() {
+                                for nf in &cmp.new_files {
+                                    let k = nf.target.to_lowercase();
+                                    if new_selected.contains(&k) {
+                                        new_selected.remove(&k);
+                                    } else {
+                                        new_selected.insert(k);
+                                    }
+                                }
                             }
                             let picked = cmp
                                 .new_files
@@ -5714,6 +8680,16 @@ impl App {
                             }
                             if ui.small_button("全不选").clicked() {
                                 missing_selected.clear();
+                            }
+                            if ui.small_button("反选").clicked() {
+                                for mf in &cmp.missing_files {
+                                    let k = mf.target.to_lowercase();
+                                    if missing_selected.contains(&k) {
+                                        missing_selected.remove(&k);
+                                    } else {
+                                        missing_selected.insert(k);
+                                    }
+                                }
                             }
                             let picked = cmp
                                 .missing_files
@@ -5852,6 +8828,16 @@ impl App {
                             .color(TEXT_SUB),
                         );
                     }
+                    if pending_up.unchanged > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "另外有 {} 个文件内容和仓库完全一样，已自动跳过，不会重复上传。",
+                                pending_up.unchanged
+                            ))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        );
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -5896,8 +8882,116 @@ impl App {
                         .color(TEXT_SUB),
                 );
             } else {
-                let entries = self.edit_entries.clone();
+                let all_entries = self.edit_entries.clone();
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("查找文件：").size(12.5).color(TEXT_SUB));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.edit_search)
+                            .desired_width(200.0)
+                            .hint_text("按文件或文件夹搜索，例如 main.rs 或 src/"),
+                    );
+                    if !self.edit_search.is_empty() && ui.small_button("清空").clicked() {
+                        self.edit_search.clear();
+                    }
+                    let type_names = ["全部类型", "代码", "文档/文本", "图片", "压缩包/程序", "其他"];
+                    let idx = self.edit_type_filter.min(type_names.len() - 1);
+                    egui::ComboBox::from_id_salt("repo_edit_type_filter")
+                        .selected_text(type_names[idx])
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for (i, name) in type_names.iter().enumerate() {
+                                ui.selectable_value(&mut self.edit_type_filter, i, *name);
+                            }
+                        });
+                    let searching = !self.edit_search.trim().is_empty();
+                    if searching
+                        && self.edit_tree_key != self.edit_tree_key_now()
+                        && !self.edit_tree_loading
+                    {
+                        self.start_fetch_edit_tree(ctx);
+                    }
+                    let shown_text = if searching {
+                        if self.edit_tree_loading {
+                            "正在读取仓库全部文件…".to_string()
+                        } else if self.edit_tree_error.is_some() {
+                            "读取全部文件失败".to_string()
+                        } else {
+                            let q = self.edit_search.clone();
+                            let count = self
+                                .edit_tree_files
+                                .iter()
+                                .filter(|f| {
+                                    repo_tree_file_matches_filter(
+                                        &f.path,
+                                        &q,
+                                        self.edit_type_filter,
+                                    )
+                                })
+                                .count();
+                            format!(
+                                "在全部文件夹中找到 {} 个文件（共 {} 个）",
+                                count,
+                                self.edit_tree_files.len()
+                            )
+                        }
+                    } else {
+                        let shown = all_entries
+                            .iter()
+                            .filter(|e| {
+                                repo_entry_matches_filter(
+                                    &e.name,
+                                    e.is_dir,
+                                    &self.edit_search,
+                                    self.edit_type_filter,
+                                )
+                            })
+                            .count();
+                        format!("显示 {}／{} 项", shown, all_entries.len())
+                    };
+                    ui.label(
+                        RichText::new(shown_text)
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+                let query_now = self.edit_search.clone();
+                let filter_now = self.edit_type_filter;
+                let searching_now = !query_now.trim().is_empty();
+                let entries: Vec<github::RepoEntry> = if searching_now {
+                    if self.edit_tree_loading
+                        || self.edit_tree_error.is_some()
+                        || self.edit_tree_key != self.edit_tree_key_now()
+                    {
+                        Vec::new()
+                    } else {
+                        let q = query_now.clone();
+                        self.edit_tree_files
+                            .iter()
+                            .filter(|f| repo_tree_file_matches_filter(&f.path, &q, filter_now))
+                            .map(|f| github::RepoEntry {
+                                // 搜索结果直接显示完整路径（文件名 + 所在文件夹），方便区分同名文件
+                                name: f.path.clone(),
+                                path: f.path.clone(),
+                                is_dir: false,
+                                size: f.size,
+                                sha: f.sha.clone(),
+                            })
+                            .collect()
+                    }
+                } else {
+                    all_entries
+                        .iter()
+                        .filter(|e| {
+                            repo_entry_matches_filter(&e.name, e.is_dir, &query_now, filter_now)
+                        })
+                        .cloned()
+                        .collect()
+                };
                 let pending = self.edit_delete_pending.clone();
+                let mtime_repo_prefix = self.edit_repo_full_name().unwrap_or_default().to_lowercase();
+                let mtime_cache = self.edit_mtime_cache.clone();
+                let mtime_pending = self.edit_mtime_pending.clone();
                 let mut enter_dir: Option<String> = None;
                 let mut open_here: Option<String> = None;
                 let mut confirm_delete: Option<(String, String)> = None;
@@ -5905,22 +8999,61 @@ impl App {
                 let mut set_pending: Option<String> = None;
                 let mut set_pending_error: Option<String> = None;
                 let mut clear_pending = false;
+                let mut retry_tree = false;
 
                 egui::ScrollArea::vertical()
                     .id_salt("repo_edit_files_scroll")
-                    .max_height(330.0)
+                    .min_scrolled_height(450.0)
+                    .max_height(450.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if entries.is_empty() {
-                            ui.label(
-                                RichText::new("这个文件夹里没有文件。可以在上面新建文件夹或上传文件。")
-                                    .size(13.0)
-                                    .color(TEXT_SUB),
-                            );
+                            if searching_now && self.edit_tree_loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("正在读取仓库全部文件列表，稍等一下…")
+                                            .size(13.0)
+                                            .color(TEXT_SUB),
+                                    );
+                                });
+                            } else if searching_now {
+                                if let Some(err) = &self.edit_tree_error {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "读取仓库全部文件列表失败：{}",
+                                                err
+                                            ))
+                                            .size(13.0)
+                                            .color(RED),
+                                        );
+                                        if ui.small_button("重试").clicked() {
+                                            retry_tree = true;
+                                        }
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "在仓库所有文件夹里没有找到包含「{}」的文件。可以换一个关键词，或把类型筛选切回「全部类型」。",
+                                            query_now.trim()
+                                        ))
+                                        .size(13.0)
+                                        .color(TEXT_SUB),
+                                    );
+                                }
+                            } else {
+                                let msg = if all_entries.is_empty() {
+                                    "这个文件夹里没有文件。可以在上面新建文件夹或上传文件。"
+                                } else {
+                                    "没有符合当前搜索或类型筛选条件的文件。可以改一下搜索词，或把类型筛选切回「全部类型」。"
+                                };
+                                ui.label(RichText::new(msg).size(13.0).color(TEXT_SUB));
+                            }
                         }
                         for e in &entries {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if e.is_dir {
                                     ui.label(
                                         RichText::new(format!("文件夹：{}", e.name))
@@ -5975,6 +9108,11 @@ impl App {
                                         }
                                     }
                                 } else {
+                                    let mtime_key = format!(
+                                        "{}:{}",
+                                        mtime_repo_prefix,
+                                        e.path.to_lowercase()
+                                    );
                                     ui.label(
                                         RichText::new(format!(
                                             "文件：{}（{}）",
@@ -5984,6 +9122,23 @@ impl App {
                                         .size(13.5)
                                         .color(TEXT_MAIN),
                                     );
+                                    if let Some(sec) = mtime_cache.get(&mtime_key) {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "最后修改：{}",
+                                                format_unix_time_beijing(*sec)
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(ACCENT),
+                                        );
+                                    } else if mtime_pending.contains(&mtime_key) {
+                                        ui.label(
+                                            RichText::new("最后修改时间读取中…")
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
                                     if let Some(up) = compare_view
                                         .as_ref()
                                         .and_then(|c| c.updated_files.get(&e.path.to_lowercase()))
@@ -5993,6 +9148,9 @@ impl App {
                                             format_unix_time_beijing(up.local_mtime),
                                             format_unix_time_beijing(up.repo_mtime)
                                         ));
+                                        if mini_btn(ui, "看差异", TEXT_SUB, CARD_HOVER_BORDER).clicked() {
+                                            show_diff_req = Some(e.path.clone());
+                                        }
                                     }
                                     if pending.as_deref() == Some(e.path.as_str()) {
                                         if mini_btn(ui, "确认删除", RED, RED_BORDER).clicked() {
@@ -6015,6 +9173,11 @@ impl App {
                         }
                     });
 
+                if retry_tree {
+                    self.edit_tree_key.clear();
+                    self.edit_tree_error = None;
+                    self.start_fetch_edit_tree(ctx);
+                }
                 if let Some(p) = enter_dir {
                     self.edit_path = p;
                     self.edit_delete_pending = None;
@@ -6143,6 +9306,10 @@ impl App {
         if refresh_repos {
             self.start_fetch_repos(ctx);
         }
+        if manual_refresh_dir {
+            // 只有手动点「刷新文件列表」才清掉当前仓库的时间缓存并重新读取最后修改时间
+            self.invalidate_edit_mtime_cache_for_current_repo();
+        }
         if do_load_dir && !self.edit_working {
             self.start_load_edit_dir(ctx);
         }
@@ -6170,6 +9337,12 @@ impl App {
             {
                 self.start_upload_edit_folder(folder, ctx);
             }
+        }
+        if let Some(p) = show_diff_req {
+            self.start_edit_diff(&p, ctx);
+        }
+        if open_repo_settings {
+            self.open_repo_settings();
         }
     }
 
@@ -6240,7 +9413,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(616.0);
                 // 固定高度的滚动区域，避免窗口在较小屏幕或窗口最小尺寸下超出屏幕
-                let scroll_h = 560.0;
+                let scroll_h = (ui.ctx().content_rect().height() - 180.0).clamp(260.0, 560.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(616.0, scroll_h),
                     egui::Layout::top_down(egui::Align::LEFT),
@@ -6405,7 +9578,60 @@ impl App {
                 ui.separator();
                 ui.add_space(3.0);
 
-                // 三、历史与本地数据
+                // 三、网络与连接
+                ui.label(
+                    RichText::new("网络与连接")
+                        .size(14.5)
+                        .strong()
+                        .color(TEXT_MAIN),
+                );
+                ui.label(
+                    RichText::new("代理地址（留空 = 使用系统/环境默认代理）")
+                        .size(12.8)
+                        .color(TEXT_MAIN),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.proxy)
+                            .hint_text("例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")
+                            .desired_width(420.0)
+                            .align(egui::Align2::LEFT_CENTER),
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+                ui.label(
+                    RichText::new("连不上 GitHub 或下载/上传缓慢时填写；支持 http、https、socks5 代理，修改后立即生效。")
+                        .size(11.8)
+                        .color(TEXT_SUB),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("API 请求超时时间")
+                            .size(12.8)
+                            .color(TEXT_MAIN),
+                    );
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.settings.timeout_secs, 5..=300)
+                                .suffix(" 秒"),
+                        )
+                        .changed()
+                    {
+                        settings_changed = true;
+                    }
+                });
+                ui.label(
+                    RichText::new("普通 API 请求超过这个时间会提示超时；大文件上传、下载附件和检查更新不受这个短超时限制（最长 30 分钟）。")
+                        .size(11.8)
+                        .color(TEXT_SUB),
+                );
+                ui.add_space(5.0);
+                ui.separator();
+                ui.add_space(3.0);
+
+                // 四、历史与本地数据
                 ui.label(
                     RichText::new("历史与本地数据")
                         .size(14.5)
@@ -6558,6 +9784,7 @@ impl App {
             if let Err(e) = self.settings.save() {
                 self.settings_notice = Some((e, true));
             }
+            github::set_network_config(&self.settings.proxy, self.settings.timeout_secs);
             if self.settings.default_repo_private != private_before {
                 self.repo_private = self.settings.default_repo_private;
             }
@@ -6637,6 +9864,13 @@ impl App {
                 t.to_string()
             }
         };
+        let kind = if self.release_draft {
+            "草稿（暂不公开，只有你自己能看到）"
+        } else if self.release_prerelease {
+            "预发布（Beta）"
+        } else {
+            "正式版"
+        };
         let assets: Vec<String> = self
             .release_selected_assets()
             .into_iter()
@@ -6671,6 +9905,11 @@ impl App {
                 );
                 ui.label(
                     RichText::new(format!("版本标签：{}", tag))
+                        .size(13.0)
+                        .color(TEXT_MAIN),
+                );
+                ui.label(
+                    RichText::new(format!("发布类型：{}", kind))
                         .size(13.0)
                         .color(TEXT_MAIN),
                 );
@@ -6722,6 +9961,792 @@ impl App {
             self.start_release(ctx);
         } else if cancel_clicked || !open {
             self.release_confirm_open = false;
+        }
+    }
+
+    /// 编辑已有 Release 的弹窗：修改标题、更新说明、预发布/草稿状态，以及删除/替换/新增附件
+    fn draw_release_edit_dialog(&mut self, ctx: &egui::Context) {
+        if !self.release_edit_open {
+            return;
+        }
+        let Some(target) = self.release_edit_target.clone() else {
+            self.release_edit_open = false;
+            return;
+        };
+        let busy = self.release_manage_busy;
+        let error = self.release_manage_error.clone();
+        let notice = self.release_manage_notice.clone();
+        let new_assets = self.release_edit_new_assets.clone();
+        let mut open = true;
+        let mut save_clicked = false;
+        let mut cancel_clicked = false;
+        let mut pick_new_assets = false;
+        let mut upload_assets_clicked = false;
+        let mut delete_asset_req: Option<github::ReleaseAssetInfo> = None;
+        let mut remove_asset_idx: Option<usize> = None;
+        let repo_full = format!(
+            "{}/{}",
+            self.github_user.as_deref().unwrap_or(""),
+            self.release_repo_name.trim()
+        );
+        egui::Window::new("编辑已有 Release")
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(680.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(egui::Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(22, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.label(
+                    RichText::new(format!("仓库：{}   ·   版本标签：{}", repo_full, target.tag_name))
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT_MAIN),
+                );
+                ui.label(
+                    RichText::new("版本标签不能在这里修改；如果标签写错了，可以删除这个 Release 后换版本号重新发布。")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+                field_label(ui, "发布标题");
+                ui.add_space(3.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.release_edit_title)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("不填就用版本标签"),
+                );
+                ui.add_space(6.0);
+                field_label(ui, "更新说明");
+                ui.add_space(3.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("release_edit_notes_scroll")
+                    .min_scrolled_height(140.0)
+                    .max_height(170.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.release_edit_notes)
+                                .desired_rows(7)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("写下这一版更新了什么"),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.release_edit_prerelease, "标记为预发布（Beta）");
+                if target.draft {
+                    ui.checkbox(&mut self.release_edit_draft, "仍然是草稿（取消勾选后保存会正式公开）");
+                } else {
+                    ui.label(
+                        RichText::new("这个 Release 已经公开，不能改回草稿。")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+
+                // ---------------- 附件管理：删除某个附件 / 上传新附件 / 替换同名附件 ----------------
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                field_label(ui, &format!("已有附件（{} 个）", target.assets.len()));
+                if target.assets.is_empty() {
+                    ui.label(
+                        RichText::new("这个 Release 还没有附件，可以在下面选择文件上传。")
+                            .size(12.0)
+                            .color(TEXT_SUB),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("release_edit_assets_scroll")
+                        .max_height(88.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for asset in &target.assets {
+                                ui.horizontal_wrapped(|ui| {
+                                    let asset_label = RichText::new(format!(
+                                        "{}（{}）",
+                                        asset.name,
+                                        format_size(asset.size)
+                                    ))
+                                    .size(12.2)
+                                    .color(TEXT_MAIN);
+                                    if asset.browser_download_url.trim().is_empty() {
+                                        ui.label(asset_label);
+                                    } else {
+                                        ui.label(asset_label).on_hover_text(format!(
+                                            "下载地址：{}",
+                                            asset.browser_download_url.trim()
+                                        ));
+                                    }
+                                    if ui
+                                        .add_enabled(!busy, ghost_button("删除附件", 88.0))
+                                        .clicked()
+                                    {
+                                        delete_asset_req = Some(asset.clone());
+                                    }
+                                });
+                            }
+                        });
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!busy, ghost_button("选择要上传的附件…", 170.0))
+                        .clicked()
+                    {
+                        pick_new_assets = true;
+                    }
+                    ui.label(
+                        RichText::new("同名附件会先删除旧附件再上传（替换同名附件）")
+                            .size(11.8)
+                            .color(TEXT_SUB),
+                    );
+                });
+                if !new_assets.is_empty() {
+                    for (idx, path) in new_assets.iter().enumerate() {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                        let same_name = target
+                            .assets
+                            .iter()
+                            .any(|a| a.name.eq_ignore_ascii_case(&name));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "待上传：{}（{}）{}",
+                                    name,
+                                    format_size(size),
+                                    if same_name {
+                                        " · 将替换同名旧附件"
+                                    } else {
+                                        ""
+                                    }
+                                ))
+                                .size(12.0)
+                                .color(if same_name { AMBER } else { TEXT_MAIN }),
+                            );
+                            if ui
+                                .add_enabled(!busy, ghost_button("移除", 62.0))
+                                .clicked()
+                            {
+                                remove_asset_idx = Some(idx);
+                            }
+                        });
+                    }
+                    ui.add_space(3.0);
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            primary_button(
+                                &format!("上传所选附件（{} 个）", new_assets.len()),
+                                230.0,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        upload_assets_clicked = true;
+                    }
+                }
+                if busy {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("正在处理附件，请稍候……")
+                                .size(12.2)
+                                .color(TEXT_SUB),
+                        );
+                    });
+                }
+                if let Some(msg) = &notice {
+                    ui.add_space(4.0);
+                    notice_frame(GREEN_SOFT, GREEN_BORDER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(msg).size(12.0).color(GREEN_STRONG));
+                    });
+                }
+                if let Some(err) = &error {
+                    ui.add_space(6.0);
+                    notice_frame(RED_SOFT, RED_BORDER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(err).size(12.5).color(RED));
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, primary_button("保存修改", 112.0))
+                            .clicked()
+                        {
+                            save_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(!busy, ghost_button("取消", 82.0))
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            });
+        if let Some(idx) = remove_asset_idx {
+            if idx < self.release_edit_new_assets.len() {
+                self.release_edit_new_assets.remove(idx);
+            }
+        }
+        if pick_new_assets {
+            if let Some(files) = rfd::FileDialog::new()
+                .set_title("选择要上传到 Release 的附件")
+                .pick_files()
+            {
+                for p in files {
+                    if p.is_file() {
+                        let key = path_key(&p);
+                        if !self
+                            .release_edit_new_assets
+                            .iter()
+                            .any(|x| path_key(x) == key)
+                        {
+                            self.release_edit_new_assets.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(asset) = delete_asset_req {
+            self.start_delete_release_asset(ctx, &target, &asset);
+        }
+        if upload_assets_clicked && !busy {
+            let files = self.release_edit_new_assets.clone();
+            self.start_upload_release_assets(ctx, &target, files);
+        }
+        if save_clicked && !busy {
+            let title = self.release_edit_title.clone();
+            let notes = self.release_edit_notes.clone();
+            let prerelease = self.release_edit_prerelease;
+            let draft = target.draft && self.release_edit_draft;
+            self.release_edit_open = false;
+            self.release_edit_target = None;
+            self.release_edit_new_assets.clear();
+            self.start_update_release(ctx, &target, &title, &notes, draft, prerelease);
+        } else if cancel_clicked || !open {
+            self.release_edit_open = false;
+            self.release_edit_target = None;
+            self.release_edit_new_assets.clear();
+        }
+    }
+
+    /// 删除已有 Release 的确认弹窗
+    fn draw_release_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.release_delete_target.clone() else {
+            return;
+        };
+        let busy = self.release_manage_busy;
+        let error = self.release_manage_error.clone();
+        let mut open = true;
+        let mut confirm_clicked = false;
+        let mut cancel_clicked = false;
+        let repo_full = format!(
+            "{}/{}",
+            self.github_user.as_deref().unwrap_or(""),
+            self.release_repo_name.trim()
+        );
+        let asset_count = target.assets.len();
+        let asset_size: u64 = target.assets.iter().map(|a| a.size).sum();
+        egui::Window::new(format!("删除 Release {}", target.tag_name))
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(540.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(egui::Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(22, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(496.0);
+                ui.label(
+                    RichText::new("确定要删除下面这个 Release 吗？删除后不能恢复：")
+                        .size(13.5)
+                        .strong()
+                        .color(RED),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("仓库：{}", repo_full))
+                        .size(13.0)
+                        .color(TEXT_MAIN),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "版本：{}   ·   {}",
+                        target.tag_name, target.title
+                    ))
+                    .size(13.0)
+                    .color(TEXT_MAIN),
+                );
+                if asset_count > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "会同时删除 {} 个附件（共 {}），包括里面已经上传的安装包。",
+                            asset_count,
+                            format_size(asset_size)
+                        ))
+                        .size(12.5)
+                        .color(AMBER),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut self.release_delete_tag,
+                    "同时删除对应的 Git 标签（tag）",
+                );
+                ui.label(
+                    RichText::new("不勾选时只删除 Release 页面和附件，Git 标签和源码提交都会保留。")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                if let Some(err) = &error {
+                    ui.add_space(6.0);
+                    notice_frame(RED_SOFT, RED_BORDER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(err).size(12.5).color(RED));
+                    });
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, ghost_button("确认删除", 104.0))
+                            .clicked()
+                        {
+                            confirm_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(!busy, primary_button("取消", 82.0))
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            });
+        if confirm_clicked && !busy {
+            let delete_tag = self.release_delete_tag;
+            self.release_delete_target = None;
+            self.start_delete_release(ctx, &target, delete_tag);
+        } else if cancel_clicked || !open {
+            self.release_delete_target = None;
+        }
+    }
+
+    /// 仓库设置弹窗：重命名、简介、公开/私有、删除仓库
+    fn draw_repo_settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.repo_settings_open {
+            return;
+        }
+        let busy = self.repo_settings_busy;
+        let error = self.repo_settings_error.clone();
+        let old_full = self.repo_settings_old_full.clone();
+        let owner = self.repo_settings_owner.clone();
+        let current_name = old_full
+            .split_once('/')
+            .map(|(_, n)| n.to_string())
+            .unwrap_or_else(|| self.repo_settings_name.trim().to_string());
+        let can_confirm_delete = !busy
+            && !current_name.is_empty()
+            && self
+                .repo_settings_delete_input
+                .trim()
+                .eq_ignore_ascii_case(&current_name);
+        let mut open = true;
+        let mut save_clicked = false;
+        let mut cancel_clicked = false;
+        let mut delete_clicked = false;
+        egui::Window::new("仓库设置")
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(560.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(egui::Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(22, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(516.0);
+                ui.label(
+                    RichText::new(format!("当前仓库：{}", old_full))
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT_MAIN),
+                );
+                ui.label(
+                    RichText::new("这里修改的是 GitHub 上的仓库本身，保存后立即生效。")
+                        .size(12.0)
+                        .color(TEXT_SUB),
+                );
+                ui.add_space(10.0);
+                field_label(ui, "仓库名（重命名）");
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}/", owner))
+                            .size(13.0)
+                            .color(TEXT_SUB),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.repo_settings_name)
+                            .desired_width(260.0)
+                            .hint_text("仓库名，只能用英文、数字、- _ ."),
+                    );
+                });
+                ui.label(
+                    RichText::new("改名后 GitHub 会把旧地址自动跳转到新地址；软件里的仓库名和本地识别文件也会同步更新。")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+                field_label(ui, "仓库简介（选填）");
+                ui.add_space(3.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.repo_settings_desc)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("一句话介绍这个仓库是做什么的"),
+                );
+                ui.add_space(8.0);
+                ui.checkbox(&mut self.repo_settings_private, "私有仓库（只有你自己能看到）");
+                ui.label(
+                    RichText::new("公开改为私有时，其他人的 star/watch 可能受影响；私有改为公开后，仓库里的所有源码和 Release 都会对所有人可见。")
+                        .size(12.0)
+                        .color(AMBER),
+                );
+                if let Some(err) = &error {
+                    ui.add_space(6.0);
+                    notice_frame(RED_SOFT, RED_BORDER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(err).size(12.5).color(RED));
+                    });
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, primary_button("保存设置", 112.0))
+                            .clicked()
+                        {
+                            save_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(!busy, ghost_button("取消", 82.0))
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                        if busy {
+                            ui.spinner();
+                            ui.label(RichText::new("正在处理…").size(12.5).color(TEXT_SUB));
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(4.0);
+                if !self.repo_settings_show_delete {
+                    if ui
+                        .add_enabled(!busy, ghost_button("删除这个仓库…", 160.0))
+                        .clicked()
+                    {
+                        self.repo_settings_show_delete = true;
+                        self.repo_settings_delete_input.clear();
+                    }
+                } else {
+                    notice_frame(RED_SOFT, RED_BORDER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("危险操作：删除仓库不可恢复！")
+                                .size(13.5)
+                                .strong()
+                                .color(RED),
+                        );
+                        ui.label(
+                            RichText::new("仓库里的所有源码、提交历史、Release、附件、Issues 和 PR 都会被删除，别人也无法再访问这个地址。")
+                                .size(12.5)
+                                .color(TEXT_MAIN),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "请输入仓库名「{}」以确认删除：",
+                                current_name
+                            ))
+                            .size(12.5)
+                            .color(TEXT_MAIN),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.repo_settings_delete_input)
+                                .desired_width(280.0)
+                                .hint_text("输入上面的仓库名"),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(can_confirm_delete, ghost_button("确认删除仓库", 164.0))
+                                .clicked()
+                            {
+                                delete_clicked = true;
+                            }
+                            if ui
+                                .add_enabled(!busy, ghost_button("取消删除", 110.0))
+                                .clicked()
+                            {
+                                self.repo_settings_show_delete = false;
+                                self.repo_settings_delete_input.clear();
+                            }
+                        });
+                    });
+                }
+            });
+        if save_clicked && !busy {
+            self.start_save_repo_settings(ctx);
+        } else if delete_clicked && can_confirm_delete {
+            self.start_delete_repo_settings(ctx);
+        } else if (cancel_clicked || !open) && !busy {
+            self.repo_settings_open = false;
+        }
+    }
+
+    /// 编辑冲突保护：保存前发现远端文件已被别人改过或删除时弹出
+    fn draw_edit_conflict_dialog(&mut self, ctx: &egui::Context) {
+        let Some(conflict) = self.edit_save_conflict.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut overwrite_clicked = false;
+        let mut reload_clicked = false;
+        let mut cancel_clicked = false;
+        let busy = self.edit_working;
+        let local_sha = self
+            .edit_file
+            .as_ref()
+            .and_then(|f| f.sha.clone())
+            .unwrap_or_default();
+        let remote_changed_text = if conflict.remote_sha.is_some() {
+            "你打开这个文件之后，GitHub 仓库里的同一个文件已经被别人改过了。"
+        } else {
+            "你打开这个文件之后，GitHub 仓库里的这个文件已经被别人删掉了。"
+        };
+        egui::Window::new("远端文件已变更")
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(egui::Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(22, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(476.0);
+                ui.label(
+                    RichText::new(remote_changed_text)
+                        .size(13.5)
+                        .strong()
+                        .color(AMBER),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("文件：{}", conflict.path))
+                        .size(13.0)
+                        .color(TEXT_MAIN),
+                );
+                let short = |s: &str| {
+                    if s.len() > 12 {
+                        s[..12].to_string()
+                    } else {
+                        s.to_string()
+                    }
+                };
+                if conflict.remote_sha.is_some() {
+                    ui.label(
+                        RichText::new(format!(
+                            "你打开时的版本：{}    远端现在的版本：{}",
+                            short(&local_sha),
+                            short(conflict.remote_sha.as_deref().unwrap_or(""))
+                        ))
+                        .size(12.0)
+                        .color(TEXT_SUB),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("如果直接用你的内容保存，会覆盖别人在 GitHub 上做的修改；也可以重新加载远端最新内容（会丢掉你当前还没保存的修改），或者取消回到编辑框继续保留你的版本。")
+                        .size(12.2)
+                        .color(TEXT_SUB),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, primary_button("用我的版本覆盖", 152.0))
+                            .clicked()
+                        {
+                            overwrite_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(!busy, ghost_button("重新加载远端文件", 152.0))
+                            .clicked()
+                        {
+                            reload_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(!busy, ghost_button("取消", 82.0))
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                    });
+                });
+            });
+        if overwrite_clicked && !busy {
+            let remote_sha = conflict.remote_sha.clone();
+            self.edit_save_conflict = None;
+            self.start_save_edit_file_force(ctx, remote_sha);
+        } else if reload_clicked && !busy {
+            let path = conflict.path.clone();
+            self.edit_save_conflict = None;
+            self.start_open_edit_file(path, ctx);
+        } else if cancel_clicked || !open {
+            self.edit_save_conflict = None;
+        }
+    }
+
+    /// 真正的文本 Diff 弹窗：显示仓库旧版本 → 本地新版本具体改了哪些行
+    fn draw_edit_diff_dialog(&mut self, ctx: &egui::Context) {
+        if !self.edit_diff_open {
+            return;
+        }
+        let loading = self.edit_diff_loading;
+        let error = self.edit_diff_error.clone();
+        let result = self.edit_diff_result.as_ref();
+        let title = self.edit_diff_title.clone();
+        let mut open = true;
+        let mut close_clicked = false;
+        egui::Window::new(format!("文件差异对比：{}", title))
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(820.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(egui::Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(20, 14)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(780.0);
+                if loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("正在读取仓库旧版本并计算差异…")
+                                .size(13.0)
+                                .color(TEXT_SUB),
+                        );
+                    });
+                } else if let Some(err) = &error {
+                    notice_frame(RED_SOFT, RED_BORDER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(err).size(13.0).color(RED));
+                    });
+                } else if let Some(res) = result {
+                    ui.label(
+                        RichText::new(&res.title)
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT_MAIN),
+                    );
+                    if let Some(note) = &res.note {
+                        ui.label(RichText::new(note).size(12.5).color(AMBER));
+                    }
+                    if res.added > 0 || res.removed > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("+{} 行", res.added))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(GREEN_STRONG),
+                            );
+                            ui.label(
+                                RichText::new(format!("-{} 行", res.removed))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(RED),
+                            );
+                            ui.label(
+                                RichText::new("红色是仓库旧版本里的行，绿色是本地新增/修改后的行，灰色是没变的行。")
+                                    .size(12.0)
+                                    .color(TEXT_SUB),
+                            );
+                        });
+                    }
+                    if !res.lines.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("repo_edit_diff_scroll")
+                            .max_height(420.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for line in &res.lines {
+                                    let color = match line.kind {
+                                        DiffLineKind::Add => GREEN_STRONG,
+                                        DiffLineKind::Remove => RED,
+                                        DiffLineKind::Same => TEXT_SUB,
+                                    };
+                                    ui.label(
+                                        RichText::new(&line.text)
+                                            .size(12.5)
+                                            .color(color)
+                                            .monospace(),
+                                    );
+                                }
+                            });
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ghost_button("关闭", 82.0)).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+        if !open || close_clicked {
+            self.edit_diff_open = false;
         }
     }
 }
@@ -6808,6 +10833,7 @@ impl eframe::App for App {
                     let same_user = self.github_user.as_deref() == Some(user.login.as_str());
                     self.github_user = Some(user.login.clone());
                     self.github_scopes = user.scopes.clone();
+                    self.token_expires_at = user.token_expires_at;
                     if !same_user {
                         self.repos_list.clear();
                         self.repos_loaded = false;
@@ -6822,6 +10848,7 @@ impl eframe::App for App {
                     self.login_busy = false;
                     self.github_user = None;
                     self.github_scopes = None;
+                    self.token_expires_at = None;
                     if e.contains("无效") || e.contains("过期") {
                         github::clear_auth();
                     }
@@ -6844,17 +10871,36 @@ impl eframe::App for App {
                     Ok(PublishMsg::Progress(s)) => {
                         self.publish_status = s;
                     }
-                    Ok(PublishMsg::Done(Ok((full, url)))) => {
+                    Ok(PublishMsg::Done(Ok((full, url, _)))) => {
                         self.publish_busy = false;
                         self.publish_cancel = None;
                         self.publish_status = "上传完成".into();
                         self.publish_url = Some(url);
                         self.publish_full_name = Some(full.clone());
                         self.publish_error = None;
+                        self.publish_failed_file = None;
+                        self.publish_remaining_files.clear();
                         if let Some((_, name)) = full.split_once('/') {
                             self.release_repo_name = name.to_string();
                         }
                         self.release_saved_full = Some(full);
+                        break;
+                    }
+                    Ok(PublishMsg::UploadFailed {
+                        message,
+                        failed_file,
+                        remaining_files,
+                        done,
+                        total,
+                    }) => {
+                        self.publish_busy = false;
+                        self.publish_cancel = None;
+                        self.publish_status.clear();
+                        self.publish_failed_file = failed_file;
+                        self.publish_remaining_files = remaining_files;
+                        self.publish_upload_done = done;
+                        self.publish_upload_total = total;
+                        self.publish_error = Some(message);
                         break;
                     }
                     Ok(PublishMsg::Cancelled(msg)) => {
@@ -6893,18 +10939,24 @@ impl eframe::App for App {
                     Ok(PublishMsg::Progress(s)) => {
                         self.release_status = s;
                     }
-                    Ok(PublishMsg::Done(Ok((url, full)))) => {
+                    Ok(PublishMsg::Done(Ok((url, full, verify)))) => {
                         self.release_busy = false;
                         self.release_cancel = None;
                         self.release_status = "发布完成".into();
                         self.release_url = Some(url);
                         self.release_full_name = Some(full);
+                        self.release_verify = verify;
                         self.release_error = None;
                         // 发布成功后旧的重复检测结果已经过期，下次进第 5 步重新检测
                         self.release_dup_sig = None;
+                        self.release_dup_auto_sig = None;
                         self.release_dup_note = None;
                         self.release_dup_error = None;
                         self.release_dup_matches.clear();
+                        self.release_dup_latest_lines.clear();
+                        self.release_draft = false;
+                        self.release_prerelease = false;
+                        self.start_fetch_releases(&ctx);
                         break;
                     }
                     Ok(PublishMsg::Cancelled(msg)) => {
@@ -6912,6 +10964,7 @@ impl eframe::App for App {
                         self.release_cancel = None;
                         self.release_status.clear();
                         self.release_error = Some(msg);
+                        self.start_fetch_releases(&ctx);
                         break;
                     }
                     Ok(PublishMsg::Done(Err(e))) => {
@@ -6919,6 +10972,15 @@ impl eframe::App for App {
                         self.release_cancel = None;
                         self.release_status.clear();
                         self.release_error = Some(e);
+                        self.start_fetch_releases(&ctx);
+                        break;
+                    }
+                    Ok(PublishMsg::UploadFailed { message, .. }) => {
+                        self.release_busy = false;
+                        self.release_cancel = None;
+                        self.release_status.clear();
+                        self.release_error = Some(message);
+                        self.start_fetch_releases(&ctx);
                         break;
                     }
                     Err(TryRecvError::Empty) => {
@@ -6952,6 +11014,7 @@ impl eframe::App for App {
                         match res {
                             Ok(report) => {
                                 self.release_dup_error = None;
+                                self.release_dup_latest_lines = report.latest_lines;
                                 self.release_dup_matches = report.matches;
                                 if self.release_dup_matches.is_empty() {
                                     self.release_dup_note = Some(if report.releases_checked == 0 {
@@ -6969,6 +11032,7 @@ impl eframe::App for App {
                             Err(e) => {
                                 self.release_dup_note = None;
                                 self.release_dup_matches.clear();
+                                self.release_dup_latest_lines.clear();
                                 self.release_dup_error = Some(e);
                             }
                         }
@@ -6980,6 +11044,170 @@ impl eframe::App for App {
                 Err(TryRecvError::Disconnected) => {
                     self.release_dup_busy = false;
                     self.release_dup_error = Some("检测线程意外结束，请重试。".into());
+                }
+            }
+        }
+
+        // 接收「已有 Release」列表读取结果
+        if self.release_list_loading {
+            match self.release_list_rx.try_recv() {
+                Ok((full, res)) => {
+                    let current_full = self.github_user.clone().and_then(|user| {
+                        github::validate_repo_name(&self.release_repo_name)
+                            .ok()
+                            .map(|repo| format!("{}/{}", user, repo))
+                    });
+                    if current_full
+                        .as_deref()
+                        .map(|cur| cur.eq_ignore_ascii_case(&full))
+                        .unwrap_or(false)
+                    {
+                        self.release_list_loading = false;
+                        match res {
+                            Ok(list) => {
+                                self.release_list = list;
+                                self.release_list_error = None;
+                                // 如果编辑已有 Release 的弹窗还开着，同步刷新里面的附件列表
+                                if let Some(target) = self.release_edit_target.as_mut() {
+                                    if let Some(updated) = self
+                                        .release_list
+                                        .iter()
+                                        .find(|r| r.id == target.id)
+                                        .cloned()
+                                    {
+                                        *target = updated;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                self.release_list_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.release_list_loading = false;
+                    self.release_list_error =
+                        Some("读取 Release 列表的线程意外结束，请重试。".into());
+                }
+            }
+        }
+
+        // 接收「已有 Release」编辑/删除操作的结果
+        if self.release_manage_busy {
+            match self.release_manage_rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    self.release_manage_busy = false;
+                    self.release_manage_error = None;
+                    if msg.starts_with("附件上传完成") {
+                        self.release_edit_new_assets.clear();
+                    }
+                    self.release_manage_notice = Some(msg);
+                    self.start_fetch_releases(&ctx);
+                }
+                Ok(Err(e)) => {
+                    self.release_manage_busy = false;
+                    let refresh = e.contains("Release 已经删除了");
+                    self.release_manage_error = Some(e);
+                    if refresh {
+                        self.start_fetch_releases(&ctx);
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.release_manage_busy = false;
+                    self.release_manage_error =
+                        Some("Release 管理操作的线程意外结束，请重试。".into());
+                }
+            }
+        }
+
+        // 接收第 5 步仓库分支/标签列表的读取结果
+        if self.release_refs_loading {
+            match self.release_refs_rx.try_recv() {
+                Ok((full, res)) => {
+                    let current_full = self.github_user.clone().and_then(|user| {
+                        github::validate_repo_name(&self.release_repo_name)
+                            .ok()
+                            .map(|repo| format!("{}/{}", user, repo))
+                    });
+                    self.release_refs_loading = false;
+                    if current_full
+                        .as_deref()
+                        .map(|cur| cur.eq_ignore_ascii_case(&full))
+                        .unwrap_or(false)
+                    {
+                        match res {
+                            Ok((branches, tags)) => {
+                                self.release_branches = branches;
+                                self.release_tags = tags;
+                                self.release_refs_error = None;
+                            }
+                            Err(e) => {
+                                self.release_branches.clear();
+                                self.release_tags.clear();
+                                self.release_refs_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.release_refs_loading = false;
+                    self.release_refs_error =
+                        Some("读取分支/标签列表的线程意外结束，请重试。".into());
+                }
+            }
+        }
+
+        // 接收仓库设置（重命名/改简介/改可见性/删除仓库）的结果
+        if self.repo_settings_busy {
+            match self.repo_settings_rx.try_recv() {
+                Ok(Ok(outcome)) => {
+                    self.repo_settings_busy = false;
+                    self.repo_settings_error = None;
+                    self.apply_repo_manage_outcome(outcome, &ctx);
+                }
+                Ok(Err(e)) => {
+                    self.repo_settings_busy = false;
+                    self.repo_settings_error = Some(e);
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.repo_settings_busy = false;
+                    self.repo_settings_error =
+                        Some("仓库设置操作的线程意外结束，请重试。".into());
+                }
+            }
+        }
+
+        // 接收文本 Diff 结果
+        if self.edit_diff_loading {
+            match self.edit_diff_rx.try_recv() {
+                Ok(Ok(res)) => {
+                    self.edit_diff_loading = false;
+                    self.edit_diff_error = None;
+                    self.edit_diff_result = Some(res);
+                }
+                Ok(Err(e)) => {
+                    self.edit_diff_loading = false;
+                    self.edit_diff_error = Some(e);
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.edit_diff_loading = false;
+                    self.edit_diff_error = Some("读取差异的后台任务意外结束，请重试。".into());
                 }
             }
         }
@@ -7112,16 +11340,24 @@ impl eframe::App for App {
         }
 
         // 接收「编辑仓库文件」后台操作结果
-        if self.edit_working {
+        // 需要一直取消息：文件最后修改时间是在目录列表读完后由后台线程陆续发回的，
+        // 这时 edit_working 已经是 false，如果只在 edit_working 时才接收，界面就会一直停在「读取中」。
+        loop {
             match self.edit_rx.try_recv() {
                 Ok(EditMsg::Dir(Ok(entries))) => {
                     self.edit_working = false;
                     self.clear_edit_cancel();
                     self.edit_dir_loaded = true;
                     self.edit_entries = entries;
+                    // 目录内容变了（进入文件夹、保存/删除/上传之后），递归搜索用的旧文件列表失效
+                    self.edit_tree_files.clear();
+                    self.edit_tree_key.clear();
+                    self.edit_tree_error = None;
                     self.edit_error = None;
                     self.edit_delete_pending = None;
                     self.edit_status.clear();
+                    // 后台读取当前目录文件的最后提交时间（显示在文件列表里）
+                    self.start_fetch_edit_mtimes(&ctx);
                     // 文件列表读完后：如果本地文件没变就复用上一次对比记录，变了才重新自动对比
                     self.ensure_edit_compare(&ctx);
                 }
@@ -7131,6 +11367,21 @@ impl eframe::App for App {
                     self.clear_edit_compare();
                     self.edit_error = Some(e);
                     self.edit_status.clear();
+                }
+                Ok(EditMsg::Tree { key, result }) => {
+                    self.edit_tree_loading = false;
+                    if key == self.edit_tree_key_now() {
+                        match result {
+                            Ok(files) => {
+                                self.edit_tree_files = files;
+                                self.edit_tree_error = None;
+                            }
+                            Err(e) => {
+                                self.edit_tree_files.clear();
+                                self.edit_tree_error = Some(e);
+                            }
+                        }
+                    }
                 }
                 Ok(EditMsg::File(Ok((path, fc)))) => {
                     self.edit_working = false;
@@ -7153,12 +11404,44 @@ impl eframe::App for App {
                     self.edit_error = Some(e);
                     self.edit_status.clear();
                 }
+                Ok(EditMsg::SaveConflict { path, remote_sha }) => {
+                    self.edit_working = false;
+                    self.clear_edit_cancel();
+                    self.edit_status.clear();
+                    self.edit_save_conflict = Some(EditSaveConflict { path, remote_sha });
+                }
+                Ok(EditMsg::Mtime {
+                    key,
+                    secs,
+                    generation,
+                }) => {
+                    // 文件修改后旧请求的结果直接丢弃，避免把修改前的时间写回缓存
+                    let repo_key = key.split_once(':').map(|(r, _)| r).unwrap_or("");
+                    let cur_gen = *self
+                        .edit_mtime_generations
+                        .get(repo_key)
+                        .unwrap_or(&0);
+                    if generation == cur_gen {
+                        self.edit_mtime_pending.remove(&key);
+                        if let Some(sec) = secs {
+                            if sec >= 0 {
+                                self.edit_mtime_cache.insert(key, sec as u64);
+                            }
+                        }
+                    }
+                }
                 Ok(EditMsg::Saved(Ok(()))) => {
                     self.edit_working = false;
                     self.clear_edit_cancel();
                     self.edit_status.clear();
+                    let edited_paths: Vec<String> = self
+                        .edit_file
+                        .as_ref()
+                        .map(|f| vec![f.path.clone()])
+                        .unwrap_or_default();
                     self.edit_file = None;
                     self.invalidate_current_edit_compare_cache();
+                    self.invalidate_edit_mtime_paths(&edited_paths, &[]);
                     self.start_load_edit_dir(&ctx);
                     let msg = "已保存并提交到 GitHub。".to_string();
                     self.edit_notice = Some(msg.clone());
@@ -7179,6 +11462,9 @@ impl eframe::App for App {
                     self.edit_error = None;
                     self.edit_cancelled_note = None;
                     self.invalidate_current_edit_compare_cache();
+                    let paths = std::mem::take(&mut self.edit_mtime_invalidate_paths);
+                    let folders = std::mem::take(&mut self.edit_mtime_invalidate_folders);
+                    self.invalidate_edit_mtime_paths(&paths, &folders);
                     self.start_load_edit_dir(&ctx);
                     self.edit_notice = Some(msg.clone());
                     self.edit_notice_timer = Some((msg, Instant::now() + Duration::from_secs(5)));
@@ -7196,6 +11482,9 @@ impl eframe::App for App {
                     self.edit_notice = None;
                     self.edit_cancelled_note = None;
                     self.invalidate_current_edit_compare_cache();
+                    let paths = std::mem::take(&mut self.edit_mtime_invalidate_paths);
+                    let folders = std::mem::take(&mut self.edit_mtime_invalidate_folders);
+                    self.invalidate_edit_mtime_paths(&paths, &folders);
                     let n_left = remaining.len();
                     self.edit_error = Some(format!(
                         "{}（已完成 {}／{} 个，还有 {} 个没上传成功，可以点下面的「重试失败文件」继续）",
@@ -7212,7 +11501,13 @@ impl eframe::App for App {
                     self.edit_working = false;
                     self.clear_edit_cancel();
                     self.edit_status.clear();
+                    let paths = std::mem::take(&mut self.edit_mtime_invalidate_paths);
+                    let folders = std::mem::take(&mut self.edit_mtime_invalidate_folders);
+                    self.invalidate_edit_mtime_paths(&paths, &folders);
                     self.edit_error = Some(e);
+                }
+                Ok(EditMsg::DeleteLog(p)) => {
+                    self.edit_delete_log = Some(p);
                 }
                 Ok(EditMsg::Deleted(Ok(msg))) => {
                     self.edit_working = false;
@@ -7220,6 +11515,9 @@ impl eframe::App for App {
                     self.edit_status.clear();
                     self.edit_delete_pending = None;
                     self.invalidate_current_edit_compare_cache();
+                    let paths = std::mem::take(&mut self.edit_mtime_invalidate_paths);
+                    let folders = std::mem::take(&mut self.edit_mtime_invalidate_folders);
+                    self.invalidate_edit_mtime_paths(&paths, &folders);
                     self.start_load_edit_dir(&ctx);
                     self.edit_notice = Some(msg.clone());
                     self.edit_notice_timer = Some((msg, Instant::now() + Duration::from_secs(5)));
@@ -7228,6 +11526,9 @@ impl eframe::App for App {
                     self.edit_working = false;
                     self.clear_edit_cancel();
                     self.edit_status.clear();
+                    let paths = std::mem::take(&mut self.edit_mtime_invalidate_paths);
+                    let folders = std::mem::take(&mut self.edit_mtime_invalidate_folders);
+                    self.invalidate_edit_mtime_paths(&paths, &folders);
                     self.edit_error = Some(e);
                 }
                 Ok(EditMsg::FolderCreated(Ok(folder))) => {
@@ -7259,8 +11560,17 @@ impl eframe::App for App {
                     self.edit_working = false;
                     self.clear_edit_cancel();
                     self.edit_status.clear();
-                    if res.overwrites.is_empty() {
-                        // 没有同名文件：直接开始上传
+                    if res.tasks.is_empty() {
+                        if res.unchanged > 0 {
+                            self.edit_notice = Some(format!(
+                                "检查完成：有 {} 个文件内容和仓库里完全一样，已自动跳过，不需要重新上传。",
+                                res.unchanged
+                            ));
+                        } else {
+                            self.edit_error = Some("没有需要上传的文件。".into());
+                        }
+                    } else if res.overwrites.is_empty() {
+                        // 没有同名文件：直接开始上传（内容相同的文件已在检查时跳过）
                         self.start_upload_tasks(
                             res.tasks,
                             res.folder_name,
@@ -7273,6 +11583,7 @@ impl eframe::App for App {
                             tasks: res.tasks,
                             folder_name: res.folder_name,
                             overwrites: res.overwrites,
+                            unchanged: res.unchanged,
                         });
                     }
                 }
@@ -7281,7 +11592,7 @@ impl eframe::App for App {
                     self.clear_edit_cancel();
                     self.edit_status.clear();
                     self.edit_error = Some(format!(
-                        "上传前检查仓库里的同名文件失败，没有上传任何文件：{}",
+                        "上传前检查仓库里已有文件失败，没有上传任何文件：{}",
                         e
                     ));
                 }
@@ -7297,6 +11608,9 @@ impl eframe::App for App {
                     self.edit_error = None;
                     self.edit_notice = None;
                     self.invalidate_current_edit_compare_cache();
+                    let paths = std::mem::take(&mut self.edit_mtime_invalidate_paths);
+                    let folders = std::mem::take(&mut self.edit_mtime_invalidate_folders);
+                    self.invalidate_edit_mtime_paths(&paths, &folders);
                     self.edit_cancelled_note = Some(match folder_name {
                         Some(name) => format!(
                             "已取消上传文件夹「{}」：停止前已上传 {}／{} 个文件，已经上传的文件会保留在仓库里。",
@@ -7321,6 +11635,9 @@ impl eframe::App for App {
                     self.edit_error = None;
                     self.edit_notice = None;
                     self.invalidate_current_edit_compare_cache();
+                    let paths = std::mem::take(&mut self.edit_mtime_invalidate_paths);
+                    let folders = std::mem::take(&mut self.edit_mtime_invalidate_folders);
+                    self.invalidate_edit_mtime_paths(&paths, &folders);
                     self.edit_cancelled_note = Some(match (single_file, folder) {
                         (Some(path), _) => format!("已取消删除「{}」，没有删除任何文件。", path),
                         (None, Some(folder)) => format!(
@@ -7331,13 +11648,17 @@ impl eframe::App for App {
                     });
                 }
                 Err(TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(80));
+                    break;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.edit_working = false;
-                    self.clear_edit_cancel();
-                    self.edit_status.clear();
-                    self.edit_error = Some("操作线程意外结束，请重试。".into());
+                    if self.edit_working {
+                        self.edit_working = false;
+                        self.clear_edit_cancel();
+                        self.edit_status.clear();
+                        self.edit_error = Some("操作线程意外结束，请重试。".into());
+                    }
+                    self.edit_tree_loading = false;
+                    break;
                 }
             }
         }
@@ -7695,6 +12016,7 @@ impl eframe::App for App {
                 self.publish_url = None;
                 self.publish_full_name = None;
                 self.publish_status.clear();
+                self.publish_preflight = None;
             }
             if p == Page::Login {
                 self.login_error = None;
@@ -7712,6 +12034,16 @@ impl eframe::App for App {
                     self.release_repo_name = self.edit_repo_name.trim().to_string();
                 }
                 self.auto_title_fetch_wanted = true;
+                // 进入第 5 步时读取当前仓库已有的 Release，显示到「已有 Release」管理区
+                self.release_list.clear();
+                self.release_list_error = None;
+                self.release_manage_error = None;
+                self.release_manage_notice = None;
+                self.release_edit_open = false;
+                self.release_delete_target = None;
+                if !self.release_repo_name.trim().is_empty() {
+                    self.start_fetch_releases(&ctx);
+                }
                 // 进入第 5 步时自动读取一次账号里已有的仓库，列表出来就能直接选
                 if self.github_user.is_some()
                     && !self.token_input.trim().is_empty()
@@ -7827,14 +12159,26 @@ impl eframe::App for App {
                     self.page,
                     self.github_user.as_deref(),
                     self.report.is_some() && !self.scanning,
+                    self.token_expires_at,
+                    self.login_busy,
                 );
                 ui.add_space(8.0);
                 if self.page == Page::Login {
-                    self.draw_login_page(ui, &ctx);
+                    egui::ScrollArea::vertical()
+                        .id_salt("login_page_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_login_page(ui, &ctx);
+                        });
                     return;
                 }
                 if self.page == Page::Publish {
-                    self.draw_publish_page(ui, &ctx);
+                    egui::ScrollArea::vertical()
+                        .id_salt("publish_page_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_publish_page(ui, &ctx);
+                        });
                     return;
                 }
                 if self.page == Page::Release {
@@ -7855,6 +12199,14 @@ impl eframe::App for App {
                         });
                     return;
                 }
+                egui::ScrollArea::vertical()
+                    .id_salt("checklist_page_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                // 整页滚动条会浮在内容右侧；这里给整页内容留出右侧空隙，
+                // 避免下面文件列表自己的滚动条和整页滚动条叠在一起。
+                let checklist_w = (ui.available_width() - 18.0).max(300.0);
+                ui.set_width(checklist_w);
                 self.draw_pick_card(ui, &ctx);
                 ui.add_space(6.0);
 
@@ -7919,6 +12271,7 @@ impl eframe::App for App {
                 }
                 ui.add_space(6.0);
                 draw_lists(ui, self.tab, rep, &mut actions);
+                    });
             });
 
         // 处理顶部账号菜单的点击
@@ -7963,6 +12316,12 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(22, 16)),
                 )
                 .show(&ctx, |ui| {
+                    let about_scroll_h = (ui.ctx().content_rect().height() - 220.0).clamp(260.0, 640.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("about_scroll")
+                        .max_height(about_scroll_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                     ui.set_width(540.0);
                     ui.horizontal(|ui| {
                         if let Some(tex) = &self.about_icon {
@@ -8110,6 +12469,7 @@ impl eframe::App for App {
                             check_update_clicked = true;
                         }
                     });
+                        });
                 });
             if check_update_clicked {
                 self.start_manual_update_check(&ctx);
@@ -8123,6 +12483,15 @@ impl eframe::App for App {
         self.draw_settings_window(&ctx);
         // 发布 Release 前的二次确认弹窗（可在设置里关闭）
         self.draw_release_confirm_dialog(&ctx);
+        // 已有 Release 的编辑 / 删除弹窗
+        self.draw_release_edit_dialog(&ctx);
+        self.draw_release_delete_dialog(&ctx);
+        // 仓库设置弹窗（重命名、简介、公开/私有、删除仓库）
+        self.draw_repo_settings_dialog(&ctx);
+        // 编辑冲突保护弹窗
+        self.draw_edit_conflict_dialog(&ctx);
+        // 文件文本差异弹窗
+        self.draw_edit_diff_dialog(&ctx);
 
         // 自动更新弹窗：显示本地旧版本号、Releases 新版本号、更新说明和下载进度
         if self.update_dialog_open {
@@ -8177,6 +12546,12 @@ impl eframe::App for App {
                             .inner_margin(egui::Margin::symmetric(22, 16)),
                     )
                     .show(&ctx, |ui| {
+                        let update_scroll_h = (ui.ctx().content_rect().height() - 220.0).clamp(260.0, 680.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("update_dialog_scroll")
+                            .max_height(update_scroll_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                         ui.set_width(580.0);
                         // 顶部：图标 + 标题
                         ui.horizontal(|ui| {
@@ -8516,6 +12891,7 @@ impl eframe::App for App {
                                 }
                             },
                         );
+                            });
                     });
                 if !open || close_clicked {
                     if self.update_downloading {
@@ -8952,6 +13328,8 @@ fn draw_header(
     page: Page,
     account: Option<&str>,
     scan_done: bool,
+    token_expires_at: Option<i64>,
+    login_busy: bool,
 ) -> Option<HeaderAction> {
     let mut action: Option<HeaderAction> = None;
     let (title, subtitle) = match page {
@@ -9095,7 +13473,7 @@ fn draw_header(
                             account_button,
                         )
                         .ui(ui, |ui| {
-                            ui.set_min_width(200.0);
+                            ui.set_min_width(280.0);
                             match account {
                                 Some(u) => {
                                     ui.label(
@@ -9103,6 +13481,54 @@ fn draw_header(
                                             .size(12.5)
                                             .color(TEXT_SUB),
                                     );
+                                    if let Some(ts) = token_expires_at {
+                                        let when = format_unix_time_beijing(ts.max(0) as u64);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "令牌过期时间：{}（北京时间）",
+                                                when
+                                            ))
+                                            .size(12.5)
+                                            .color(TEXT_SUB),
+                                        );
+                                        let now = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .map(|d| d.as_secs() as i64)
+                                            .unwrap_or(0);
+                                        let (remain, color) = if ts <= now {
+                                            ("已过期，请重新生成令牌".to_string(), RED)
+                                        } else {
+                                            let secs = ts - now;
+                                            let color = if secs <= 7 * 86400 {
+                                                AMBER
+                                            } else {
+                                                TEXT_MUTED
+                                            };
+                                            let text = if secs >= 86400 {
+                                                format!("还剩 {} 天", secs / 86400)
+                                            } else if secs >= 3600 {
+                                                format!("还剩 {} 小时", secs / 3600)
+                                            } else {
+                                                format!("还剩 {} 分钟", (secs / 60).max(1))
+                                            };
+                                            (text, color)
+                                        };
+                                        ui.label(
+                                            RichText::new(remain).size(12.0).color(color),
+                                        );
+                                    } else if login_busy {
+                                        ui.label(
+                                            RichText::new("令牌过期时间：正在读取…")
+                                                .size(12.5)
+                                                .color(TEXT_SUB),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("令牌过期时间：永不过期（未设置过期时间）")
+                                                .size(12.5)
+                                                .color(GREEN_STRONG),
+                                        );
+                                    }
                                     ui.separator();
                                     if ui.button("打开我的 GitHub 主页").clicked() {
                                         action = Some(HeaderAction::OpenProfile);
@@ -11639,5 +16065,57 @@ SRC\MAIN.RS
         assert_eq!(next_release_tag("v1.2-beta"), "v1.2-beta.1");
         assert_eq!(next_release_tag(""), "v1.0.0");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn line_diff_reports_added_and_removed_lines() {
+        let (lines, added, removed, truncated) =
+            compute_line_diff("第一行\n旧内容\n第三行\n", "第一行\n新内容\n第三行\n");
+        assert_eq!((added, removed, truncated), (1, 1, false));
+        assert!(lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Remove && l.text.contains("旧内容")));
+        assert!(lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Add && l.text.contains("新内容")));
+        assert!(lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Same && l.text.contains("第一行")));
+        let (_, added2, removed2, _) = compute_line_diff("同一份内容\n", "同一份内容\n");
+        assert_eq!((added2, removed2), (0, 0));
+    }
+
+    #[test]
+    fn edit_file_filter_matches_name_and_type() {
+        assert_eq!(repo_file_type_group("main.rs"), 1);
+        assert_eq!(repo_file_type_group("README.md"), 2);
+        assert_eq!(repo_file_type_group("icon.PNG"), 3);
+        assert_eq!(repo_file_type_group("setup.exe"), 4);
+        assert_eq!(repo_file_type_group("data.xyz"), 5);
+        assert!(repo_entry_matches_filter("main.rs", false, "MAIN", 0));
+        assert!(repo_entry_matches_filter("main.rs", false, "", 1));
+        assert!(!repo_entry_matches_filter("README.md", false, "", 1));
+        assert!(!repo_entry_matches_filter("src", true, "", 1));
+        assert!(repo_entry_matches_filter("src", true, "sr", 0));
+
+        // 递归搜索：按完整路径匹配，能搜到子文件夹里的文件
+        assert!(repo_tree_file_matches_filter("src/ui/main.rs", "ui/ma", 0));
+        assert!(repo_tree_file_matches_filter("src/ui/main.rs", "MAIN.RS", 0));
+        assert!(repo_tree_file_matches_filter("src/ui/main.rs", "src", 1));
+        assert!(!repo_tree_file_matches_filter("src/ui/main.rs", "README", 0));
+        assert!(!repo_tree_file_matches_filter("README.md", "", 1));
+        assert!(repo_tree_file_matches_filter("docs/readme.md", "docs", 2));
+    }
+
+    #[test]
+    fn delete_log_is_written_with_file_list() {
+        let repo = format!("test-del-log-{}", std::process::id());
+        let p = store::write_delete_log(&repo, &["src/a.rs".to_string(), "README.md".to_string()])
+            .expect("写入删除操作记录失败");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("src/a.rs"));
+        assert!(text.contains("README.md"));
+        assert!(text.contains(&repo));
+        let _ = std::fs::remove_file(&p);
     }
 }

@@ -69,6 +69,10 @@ pub struct Settings {
     pub default_branch: String,
     pub confirm_release: bool,
     pub folder_history_max: usize,
+    /// 网络代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080；留空 = 使用系统/环境默认）
+    pub proxy: String,
+    /// GitHub API 请求超时时间（秒），大文件上传/下载不受这个短超时限制
+    pub timeout_secs: u64,
 }
 
 impl Default for Settings {
@@ -81,6 +85,8 @@ impl Default for Settings {
             default_branch: "main".to_string(),
             confirm_release: true,
             folder_history_max: 12,
+            proxy: String::new(),
+            timeout_secs: 40,
         }
     }
 }
@@ -144,6 +150,14 @@ impl Settings {
                         s.folder_history_max = n.clamp(1, 30);
                     }
                 }
+                "proxy" => {
+                    s.proxy = v.trim().to_string();
+                }
+                "timeout_secs" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        s.timeout_secs = n.clamp(5, 300);
+                    }
+                }
                 _ => {}
             }
         }
@@ -159,8 +173,9 @@ impl Settings {
         } else {
             6
         };
+        let proxy = self.proxy.trim().replace(['\r', '\n'], "");
         let body = format!(
-            "auto_check_update={}\nauto_scan_last_folder={}\nupload_workers={}\ndefault_repo_private={}\ndefault_branch={}\nconfirm_release={}\nfolder_history_max={}\n",
+            "auto_check_update={}\nauto_scan_last_folder={}\nupload_workers={}\ndefault_repo_private={}\ndefault_branch={}\nconfirm_release={}\nfolder_history_max={}\nproxy={}\ntimeout_secs={}\n",
             self.auto_check_update as u8,
             self.auto_scan_last_folder as u8,
             workers,
@@ -168,6 +183,8 @@ impl Settings {
             branch,
             self.confirm_release as u8,
             self.folder_history_max.clamp(1, 30),
+            proxy,
+            self.timeout_secs.clamp(5, 300),
         );
         std::fs::write(settings_path(), body).map_err(|e| format!("无法保存设置：{}", e))
     }
@@ -530,6 +547,34 @@ pub fn clear_folder_history() -> Result<(), String> {
     }
 }
 
+/// 删除仓库文件前导出操作记录（仓库、时间、即将删除的完整文件清单），
+/// 保存到本机配置目录的 operation_logs 下，方便以后核对或找回路径。
+pub fn write_delete_log(repo_full: &str, files: &[String]) -> Result<PathBuf, String> {
+    let dir = config_dir().join("operation_logs");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建操作记录目录：{}", e))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let safe_repo: String = repo_full
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("delete_{}_{}.txt", safe_repo, stamp));
+    let mut text = String::new();
+    text.push_str("# RepoPilot 删除操作记录\n");
+    text.push_str(&format!("repo={}\n", repo_full));
+    text.push_str(&format!("time_unix={}\n", stamp));
+    text.push_str(&format!("file_count={}\n", files.len()));
+    text.push_str("# 以下文件将在本次操作中从 GitHub 仓库删除：\n");
+    for f in files {
+        text.push_str(f);
+        text.push('\n');
+    }
+    std::fs::write(&path, text).map_err(|e| format!("导出删除操作记录失败：{}", e))?;
+    Ok(path)
+}
+
 /// 在历史记录里找对应某个 GitHub 仓库的本地文件夹（按最近使用的顺序查找）。
 /// 只返回当前仍然存在、带有效识别文件且仓库匹配的文件夹。
 pub fn find_history_folder_for_repo(full_name: &str, limit: usize) -> Option<PathBuf> {
@@ -883,6 +928,8 @@ mod tests {
         assert_eq!(defaults.default_branch, "main");
         assert!(defaults.confirm_release);
         assert_eq!(defaults.folder_history_max, 12);
+        assert!(defaults.proxy.is_empty());
+        assert_eq!(defaults.timeout_secs, 40);
         let custom = Settings {
             auto_check_update: false,
             auto_scan_last_folder: false,
@@ -891,6 +938,8 @@ mod tests {
             default_branch: "master".to_string(),
             confirm_release: false,
             folder_history_max: 5,
+            proxy: "http://127.0.0.1:7890".to_string(),
+            timeout_secs: 80,
         };
         custom.save().unwrap();
         assert_eq!(Settings::load(), custom);
