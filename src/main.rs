@@ -3609,7 +3609,7 @@ impl App {
         )
     }
 
-    /// 第 5 步：检测勾选的附件和仓库里已有 Release 的附件是否相同或同名。
+    /// 第 5 步：检测勾选的附件和仓库里往期 Release 的附件是否内容相同（不比较同名）。
     fn start_check_release_duplicates(&mut self, ctx: &egui::Context) {
         if self.release_dup_busy {
             return;
@@ -7581,7 +7581,7 @@ impl App {
                     ghost_button("检查附件是否重复", 164.0),
                 );
                 if dup_btn
-                    .on_hover_text("检查当前勾选的附件和这个仓库里已有 Release 的附件是否相同或同名；发现相同会警告")
+                    .on_hover_text("检查当前勾选的附件和这个仓库里往期 Release 的附件是否内容相同（只比较 SHA-256，不比较文件名）；发现内容相同会提示")
                     .clicked()
                 {
                     check_dups = true;
@@ -7691,7 +7691,7 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(format!(
-                                "提示：发现 {} 个要上传的附件和 Release 里已上传的文件相同或同名！",
+                                "提示：发现 {} 个要上传的附件和往期 Release 里已上传的文件内容完全相同！",
                                 matches.len()
                             ))
                             .size(13.5)
@@ -7710,15 +7710,11 @@ impl App {
                                 for m in &matches {
                                     let text = match m.kind {
                                         github::ReleaseDuplicateKind::SameFile => format!(
-                                            "• 「{}」和 Release「{}」里已上传的「{}」相同（同名且大小一致）",
+                                            "• 「{}」和 Release「{}」里已上传的「{}」内容完全相同（同名）",
                                             m.local_label, m.release_tag, m.asset_name
                                         ),
                                         github::ReleaseDuplicateKind::SameContent => format!(
-                                            "• 「{}」和 Release「{}」里已上传的「{}」内容完全相同（只是文件名不同）",
-                                            m.local_label, m.release_tag, m.asset_name
-                                        ),
-                                        github::ReleaseDuplicateKind::SameName => format!(
-                                            "• 「{}」和 Release「{}」里已上传的「{}」同名，但内容不同；同一个 Release 不能重复上传同名附件",
+                                            "• 「{}」和 Release「{}」里已上传的「{}」内容完全相同（文件名不同）",
                                             m.local_label, m.release_tag, m.asset_name
                                         ),
                                     };
@@ -7727,7 +7723,7 @@ impl App {
                             });
                         ui.add_space(3.0);
                         ui.label(
-                            RichText::new("建议：取消勾选这些附件、先删掉 Release 里的旧附件，或者换一个新的版本号再发布；如果仍然上传同名附件，GitHub 可能会拒绝。")
+                            RichText::new("说明：只校验文件内容是否相同（按 SHA-256 比较），文件名与往期 Release 相同但内容不同不会提示，可以正常上传；如果是有意重复发布同一个文件，忽略此提示即可。")
                                 .size(12.0)
                                 .color(AMBER),
                         );
@@ -11514,7 +11510,7 @@ impl eframe::App for App {
                                         "检测完成：这个仓库里还没有发布过 Release，没有发现相同的已上传文件。".into()
                                     } else {
                                         format!(
-                                            "检测完成：检查了这个仓库里的 {} 个 Release，没有发现与选中附件相同或同名的已上传文件。",
+                                            "检测完成：检查了这个仓库里的 {} 个 Release，没有发现与选中附件内容相同的已上传文件。",
                                             report.releases_checked
                                         )
                                     });

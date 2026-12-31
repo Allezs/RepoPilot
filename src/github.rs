@@ -3568,17 +3568,15 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// 第 5 步：检测要上传的附件和 Release 里已上传的附件是否相同 / 同名
+// 第 5 步：检测要上传的附件和往期 Release 里已上传的附件是否内容相同
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReleaseDuplicateKind {
-    /// 同名，且内容相同（GitHub 没给 sha256 时退化为「同名同大小」）
+    /// 同名，且内容完全相同（通过 GitHub 返回的 sha256 判断）
     SameFile,
     /// 文件名不同，但内容完全相同（通过 GitHub 返回的 sha256 判断）
     SameContent,
-    /// 同名但内容不同：同一个 Release 里不允许出现同名附件，上传会失败
-    SameName,
 }
 
 #[derive(Clone, Debug)]
@@ -4111,31 +4109,17 @@ pub fn check_release_duplicates(
             for asset in &rel.assets {
                 let same_name = asset.name.eq_ignore_ascii_case(&local.name);
                 let asset_digest = asset.digest.as_deref().and_then(normalize_sha256_digest);
+                // 只比较内容是否相同（SHA-256），不再因为和往期附件同名就提示；
+                // 不同 Release 之间同名附件是允许的。
                 let kind = match (asset_digest.as_deref(), local.sha256.as_deref()) {
-                    (Some(ad), Some(ld)) => {
-                        if ad.eq_ignore_ascii_case(ld) {
-                            if same_name {
-                                Some(ReleaseDuplicateKind::SameFile)
-                            } else {
-                                Some(ReleaseDuplicateKind::SameContent)
-                            }
-                        } else if same_name {
-                            Some(ReleaseDuplicateKind::SameName)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => {
+                    (Some(ad), Some(ld)) if ad.eq_ignore_ascii_case(ld) => {
                         if same_name {
-                            if asset.size == local.size {
-                                Some(ReleaseDuplicateKind::SameFile)
-                            } else {
-                                Some(ReleaseDuplicateKind::SameName)
-                            }
+                            Some(ReleaseDuplicateKind::SameFile)
                         } else {
-                            None
+                            Some(ReleaseDuplicateKind::SameContent)
                         }
                     }
+                    _ => None,
                 };
                 if let Some(kind) = kind {
                     matches.push(ReleaseDuplicateMatch {
