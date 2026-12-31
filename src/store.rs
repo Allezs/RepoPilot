@@ -33,6 +33,146 @@ fn window_size_path() -> PathBuf {
     config_dir().join("window.txt")
 }
 
+fn settings_path() -> PathBuf {
+    config_dir().join("settings.txt")
+}
+
+/// 校验并规范化分支名；不合法时返回 None
+pub fn normalize_branch_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return None;
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.starts_with('.') || name.ends_with('.')
+    {
+        return None;
+    }
+    if name.contains("..") || name.contains("//") || name.contains("@{") || name.ends_with(".lock")
+    {
+        return None;
+    }
+    if name.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// 软件设置（保存在 %APPDATA%\GitHubPublisher\settings.txt，修改后自动保存）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub auto_check_update: bool,
+    pub auto_scan_last_folder: bool,
+    pub upload_workers: usize,
+    pub default_repo_private: bool,
+    pub default_branch: String,
+    pub confirm_release: bool,
+    pub folder_history_max: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            auto_check_update: true,
+            auto_scan_last_folder: true,
+            upload_workers: 6,
+            default_repo_private: false,
+            default_branch: "main".to_string(),
+            confirm_release: true,
+            folder_history_max: 12,
+        }
+    }
+}
+
+fn parse_bool_setting(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let mut s = Settings::default();
+        let Ok(text) = std::fs::read_to_string(settings_path()) else {
+            return s;
+        };
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "auto_check_update" => {
+                    if let Some(b) = parse_bool_setting(v) {
+                        s.auto_check_update = b;
+                    }
+                }
+                "auto_scan_last_folder" => {
+                    if let Some(b) = parse_bool_setting(v) {
+                        s.auto_scan_last_folder = b;
+                    }
+                }
+                "upload_workers" => {
+                    if let Ok(n) = v.parse::<usize>() {
+                        s.upload_workers = if matches!(n, 2 | 4 | 6) { n } else { 6 };
+                    }
+                }
+                "default_repo_private" => {
+                    if let Some(b) = parse_bool_setting(v) {
+                        s.default_repo_private = b;
+                    }
+                }
+                "default_branch" => {
+                    if let Some(b) = normalize_branch_name(v) {
+                        s.default_branch = b;
+                    }
+                }
+                "confirm_release" => {
+                    if let Some(b) = parse_bool_setting(v) {
+                        s.confirm_release = b;
+                    }
+                }
+                "folder_history_max" => {
+                    if let Ok(n) = v.parse::<usize>() {
+                        s.folder_history_max = n.clamp(1, 30);
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let dir = config_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置文件夹：{}", e))?;
+        let branch = normalize_branch_name(&self.default_branch).unwrap_or_else(|| "main".into());
+        let workers = if matches!(self.upload_workers, 2 | 4 | 6) {
+            self.upload_workers
+        } else {
+            6
+        };
+        let body = format!(
+            "auto_check_update={}\nauto_scan_last_folder={}\nupload_workers={}\ndefault_repo_private={}\ndefault_branch={}\nconfirm_release={}\nfolder_history_max={}\n",
+            self.auto_check_update as u8,
+            self.auto_scan_last_folder as u8,
+            workers,
+            self.default_repo_private as u8,
+            branch,
+            self.confirm_release as u8,
+            self.folder_history_max.clamp(1, 30),
+        );
+        std::fs::write(settings_path(), body).map_err(|e| format!("无法保存设置：{}", e))
+    }
+}
+
 /// 解析窗口大小配置：每行 width=数字 / height=数字
 pub fn parse_window_size(text: &str) -> Option<(u32, u32)> {
     let mut w: Option<u32> = None;
@@ -72,8 +212,7 @@ pub fn save_window_size(width: u32, height: u32) -> Result<(), String> {
         return Ok(());
     }
     let dir = config_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("无法创建配置文件夹：{}", e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置文件夹：{}", e))?;
     let body = format!("width={}\nheight={}\n", width, height);
     let path = window_size_path();
     if let Ok(old) = std::fs::read_to_string(&path) {
@@ -214,8 +353,7 @@ pub fn write_repo_marker_if_needed(
             return Ok(false);
         }
     }
-    std::fs::write(&path, content)
-        .map_err(|e| format!("写仓库识别文件失败：{}", e))?;
+    std::fs::write(&path, content).map_err(|e| format!("写仓库识别文件失败：{}", e))?;
     Ok(true)
 }
 
@@ -307,6 +445,7 @@ pub fn save_last_folder(root: &Path) {
 }
 
 /// 第 1 步文件夹历史记录最多保留多少条
+#[cfg(test)]
 const FOLDER_HISTORY_MAX: usize = 12;
 
 fn folder_history_path() -> PathBuf {
@@ -315,7 +454,14 @@ fn folder_history_path() -> PathBuf {
 
 /// 读取选择过的文件夹历史记录（最近使用的排在最前面）。
 /// 只返回当前仍然存在、并且文件夹根目录里带有仓库识别文件的文件夹。
+#[cfg(test)]
 pub fn load_folder_history() -> Vec<PathBuf> {
+    load_folder_history_with_limit(FOLDER_HISTORY_MAX)
+}
+
+/// 按指定上限读取历史记录（设置里的条数可在 1～30 之间调整）
+pub fn load_folder_history_with_limit(limit: usize) -> Vec<PathBuf> {
+    let limit = limit.clamp(1, 30);
     let Ok(text) = std::fs::read_to_string(folder_history_path()) else {
         return Vec::new();
     };
@@ -333,7 +479,7 @@ pub fn load_folder_history() -> Vec<PathBuf> {
         }
         if path.is_dir() && load_repo_marker(&path).is_some() {
             out.push(path);
-            if out.len() >= FOLDER_HISTORY_MAX {
+            if out.len() >= limit {
                 break;
             }
         }
@@ -343,17 +489,24 @@ pub fn load_folder_history() -> Vec<PathBuf> {
 
 /// 把一个文件夹记进历史记录：只有根目录里存在仓库识别文件的文件夹才会被记录。
 /// 最近使用的排在最前面，重复的会移到最前面，最多保留 12 条。
+#[cfg(test)]
 pub fn record_folder_history(root: &Path) {
+    record_folder_history_with_limit(root, FOLDER_HISTORY_MAX);
+}
+
+/// 按指定上限记录历史文件夹（最多保留 limit 条）
+pub fn record_folder_history_with_limit(root: &Path, limit: usize) {
+    let limit = limit.clamp(1, 30);
     if !root.is_dir() || load_repo_marker(root).is_none() {
         return;
     }
     let key = key_of(root);
-    let mut list: Vec<PathBuf> = load_folder_history()
+    let mut list: Vec<PathBuf> = load_folder_history_with_limit(limit)
         .into_iter()
         .filter(|p| key_of(p) != key)
         .collect();
-    if list.len() >= FOLDER_HISTORY_MAX {
-        list.truncate(FOLDER_HISTORY_MAX - 1);
+    if list.len() >= limit {
+        list.truncate(limit - 1);
     }
     list.insert(0, root.to_path_buf());
     let dir = config_dir();
@@ -366,6 +519,56 @@ pub fn record_folder_history(root: &Path) {
         out.push('\n');
     }
     let _ = std::fs::write(folder_history_path(), out);
+}
+
+/// 清空第 1 步的文件夹历史记录（不删除项目文件夹里的识别文件）
+pub fn clear_folder_history() -> Result<(), String> {
+    match std::fs::remove_file(folder_history_path()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清空文件夹历史记录失败：{}", e)),
+    }
+}
+
+/// 在历史记录里找对应某个 GitHub 仓库的本地文件夹（按最近使用的顺序查找）。
+/// 只返回当前仍然存在、带有效识别文件且仓库匹配的文件夹。
+pub fn find_history_folder_for_repo(full_name: &str, limit: usize) -> Option<PathBuf> {
+    load_folder_history_with_limit(limit)
+        .into_iter()
+        .find(|root| {
+            load_repo_marker(root)
+                .map(|marker| repo_marker_matches(&marker, full_name))
+                .unwrap_or(false)
+        })
+}
+
+/// 按新的上限裁剪已保存的历史文件夹记录
+pub fn trim_folder_history(limit: usize) {
+    let limit = limit.clamp(1, 30);
+    let list = load_folder_history_with_limit(limit);
+    let dir = config_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let mut out = String::new();
+    for p in &list {
+        out.push_str(&p.display().to_string());
+        out.push('\n');
+    }
+    if out.is_empty() {
+        let _ = clear_folder_history();
+    } else {
+        let _ = std::fs::write(folder_history_path(), out);
+    }
+}
+
+/// 清空上传记录（本地文件夹 → 仓库的对应关系）
+pub fn clear_repo_records() -> Result<(), String> {
+    match std::fs::remove_file(repos_path()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清空上传记录失败：{}", e)),
+    }
 }
 
 /// 文件夹路径统一成小写 + 正斜杠，作为查找用的键（Windows 路径不区分大小写）
@@ -442,9 +645,7 @@ impl Store {
     /// 这个文件夹有没有任何标记、排除或取消
     pub fn has_any(&self, root: &Path) -> bool {
         match self.map.get(&key_of(root)) {
-            Some(m) => {
-                !m.must.is_empty() || !m.excluded.is_empty() || !m.unmust.is_empty()
-            }
+            Some(m) => !m.must.is_empty() || !m.excluded.is_empty() || !m.unmust.is_empty(),
             None => false,
         }
     }
@@ -464,9 +665,9 @@ impl Store {
         if on {
             entry.excluded.retain(|x| *x != rel);
             // 重新设为必须上传时，把自身以及父/子路径上的 unmust（取消记录）都清掉
-            entry.unmust.retain(|x| {
-                !is_same_or_under(x, &rel) && !is_same_or_under(&rel, x)
-            });
+            entry
+                .unmust
+                .retain(|x| !is_same_or_under(x, &rel) && !is_same_or_under(&rel, x));
             if !entry.must.iter().any(|x| *x == rel) {
                 entry.must.push(rel);
             }
@@ -492,9 +693,9 @@ impl Store {
             // 排除一个文件/文件夹时，把它身上的「必须上传」标记取消；
             // 它的父文件夹被标记为必须上传、或者里面某个文件/子文件夹被标为必须上传，也一并取消
             // （否则整目录排除 / 单文件排除都排不掉）
-            entry.must.retain(|m| {
-                !is_same_or_under(m, &rel) && !is_same_or_under(&rel, m)
-            });
+            entry
+                .must
+                .retain(|m| !is_same_or_under(m, &rel) && !is_same_or_under(&rel, m));
             if !entry.excluded.iter().any(|x| *x == rel) {
                 entry.excluded.push(rel);
             }
@@ -507,6 +708,11 @@ impl Store {
     /// 清除这个文件夹的所有标记和排除
     pub fn clear(&mut self, root: &Path) {
         self.map.remove(&key_of(root));
+    }
+
+    /// 清空所有文件夹的「必须上传 / 手动排除 / 取消自动标记」记录
+    pub fn clear_all(&mut self) {
+        self.map.clear();
     }
 
     fn cleanup(&mut self, key: &str) {
@@ -523,9 +729,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn branch_name_validation() {
+        assert_eq!(normalize_branch_name("main"), Some("main".to_string()));
+        assert_eq!(
+            normalize_branch_name(" release/v1.0 "),
+            Some("release/v1.0".to_string())
+        );
+        assert_eq!(normalize_branch_name(""), None);
+        assert_eq!(normalize_branch_name("my branch"), None);
+        assert_eq!(normalize_branch_name("feature..x"), None);
+        assert_eq!(normalize_branch_name("/main"), None);
+        assert_eq!(normalize_branch_name("main.lock"), None);
+        assert_eq!(normalize_branch_name("a:b"), None);
+    }
+
+    #[test]
     fn window_size_parse() {
-        assert_eq!(parse_window_size("width=1200\nheight=900\n"), Some((1200, 900)));
-        assert_eq!(parse_window_size("width = 1040\nheight = 800"), Some((1040, 800)));
+        assert_eq!(
+            parse_window_size("width=1200\nheight=900\n"),
+            Some((1200, 900))
+        );
+        assert_eq!(
+            parse_window_size("width = 1040\nheight = 800"),
+            Some((1040, 800))
+        );
         assert_eq!(parse_window_size("width=1200"), None);
         assert_eq!(parse_window_size("width=0\nheight=900"), None);
         assert_eq!(parse_window_size("width=99999\nheight=900"), None);
@@ -565,13 +792,7 @@ mod tests {
         // 别的仓库不能误认
         assert!(!repo_marker_matches(&m, "Allezs/Another-Repo"));
         // 换了仓库会更新识别文件
-        assert!(write_repo_marker_if_needed(
-            &tmp,
-            "Allezs/Another-Repo",
-            "",
-            "dev"
-        )
-        .unwrap());
+        assert!(write_repo_marker_if_needed(&tmp, "Allezs/Another-Repo", "", "dev").unwrap());
         let m2 = load_repo_marker(&tmp).unwrap();
         assert_eq!(m2.full_name, "Allezs/Another-Repo");
         assert_eq!(m2.default_branch, "dev");
@@ -653,6 +874,37 @@ mod tests {
         assert!(save_window_size(1200, 900).is_ok());
         assert_eq!(load_window_size(), Some((1200, 900)));
 
+        // 设置项读写与校验
+        let defaults = Settings::load();
+        assert!(defaults.auto_check_update);
+        assert!(defaults.auto_scan_last_folder);
+        assert_eq!(defaults.upload_workers, 6);
+        assert!(!defaults.default_repo_private);
+        assert_eq!(defaults.default_branch, "main");
+        assert!(defaults.confirm_release);
+        assert_eq!(defaults.folder_history_max, 12);
+        let custom = Settings {
+            auto_check_update: false,
+            auto_scan_last_folder: false,
+            upload_workers: 4,
+            default_repo_private: true,
+            default_branch: "master".to_string(),
+            confirm_release: false,
+            folder_history_max: 5,
+        };
+        custom.save().unwrap();
+        assert_eq!(Settings::load(), custom);
+        // 非法值不会破坏设置文件：仍退回默认的安全值
+        std::fs::write(
+            settings_path(),
+            "upload_workers=99\ndefault_branch=bad branch\nfolder_history_max=999\n",
+        )
+        .unwrap();
+        let loaded = Settings::load();
+        assert_eq!(loaded.upload_workers, 6);
+        assert_eq!(loaded.default_branch, "main");
+        assert_eq!(loaded.folder_history_max, 30);
+
         // 文件夹历史记录：只记录根目录带仓库识别文件的文件夹，最近使用的排最前
         let hist_a = tmp.join("hist_a");
         let hist_b = tmp.join("hist_b");
@@ -670,9 +922,28 @@ mod tests {
         // 再次使用旧文件夹会移到最前面，不产生重复
         record_folder_history(&hist_a);
         assert_eq!(load_folder_history(), vec![hist_a.clone(), hist_b.clone()]);
+        // 按仓库名能在历史里找到对应的本地文件夹，找不到时返回 None
+        assert_eq!(
+            find_history_folder_for_repo("SomeoneElse/RepoB", 12),
+            Some(hist_b.clone())
+        );
+        assert_eq!(
+            find_history_folder_for_repo("SomeoneElse/NoSuchRepo", 12),
+            None
+        );
+        // 设置里的条数上限立即生效
+        assert_eq!(load_folder_history_with_limit(1), vec![hist_a.clone()]);
+        record_folder_history_with_limit(&hist_b, 1);
+        assert_eq!(load_folder_history(), vec![hist_b.clone()]);
+        record_folder_history(&hist_a);
         // 识别文件被删掉后，历史列表里不再显示
         std::fs::remove_file(hist_b.join(REPO_MARKER_FILE)).unwrap();
         assert_eq!(load_folder_history(), vec![hist_a.clone()]);
+        // 清空历史记录
+        clear_folder_history().unwrap();
+        assert!(load_folder_history().is_empty());
+        // 清空上传记录（文件不存在时也算成功）
+        clear_repo_records().unwrap();
 
         std::env::remove_var("GHPUB_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&tmp);

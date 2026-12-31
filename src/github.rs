@@ -313,7 +313,10 @@ fn api_request(
         Err(e) => {
             cleanup_files(&cleanup);
             if e.kind() == std::io::ErrorKind::NotFound {
-                return Err("系统里找不到 curl.exe，无法连接 GitHub。请使用 Windows 10 或 Windows 11。".into());
+                return Err(
+                    "系统里找不到 curl.exe，无法连接 GitHub。请使用 Windows 10 或 Windows 11。"
+                        .into(),
+                );
             }
             return Err(format!("无法启动网络请求：{}", e));
         }
@@ -451,16 +454,18 @@ pub fn get_user(token: &str) -> Result<UserInfo, String> {
             Err(format!(
                 "登录失败（GitHub 返回 {}）。{}",
                 other,
-                if msg.is_empty() { "请稍后再试。".into() } else { msg }
+                if msg.is_empty() {
+                    "请稍后再试。".into()
+                } else {
+                    msg
+                }
             ))
         }
     }
 }
 
 pub fn open_in_browser(url: &str) {
-    let _ = hidden_command("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
+    let _ = hidden_command("cmd").args(["/C", "start", "", url]).spawn();
 }
 
 // ---------------------------------------------------------------------------
@@ -671,8 +676,7 @@ fn json_str(s: &str) -> String {
 }
 
 fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0];
@@ -699,12 +703,25 @@ fn base64_encode(data: &[u8]) -> String {
 /// 这里必须带一个初始提交（auto_init: true）：全新的空仓库直接调用 Git 数据接口
 /// 创建 blob 会被 GitHub 拒绝（409 Git Repository is empty）；后面的上传会用本次提交
 /// 生成完整文件树，再把分支强制指向这份新提交（初始 README 不会保留）。
+#[cfg(test)]
 pub fn create_repo(
     token: &str,
     owner: &str,
     name: &str,
     private: bool,
     description: &str,
+) -> Result<RepoInfo, String> {
+    create_repo_with_branch(token, owner, name, private, description, None)
+}
+
+/// 创建仓库；如果设置了默认分支名且和 GitHub 创建出来的分支不同，就把分支改名成设置里的分支名。
+pub fn create_repo_with_branch(
+    token: &str,
+    owner: &str,
+    name: &str,
+    private: bool,
+    description: &str,
+    desired_branch: Option<&str>,
 ) -> Result<RepoInfo, String> {
     let base = api_base();
     let name = validate_repo_name(name)?;
@@ -740,17 +757,50 @@ pub fn create_repo(
     if created.status != 201 {
         return Err(api_fail(created.status, &created.body, "创建仓库"));
     }
-    let full_name =
-        json_get_string(&created.body, "full_name").unwrap_or_else(|| format!("{}/{}", owner, name));
+    let full_name = json_get_string(&created.body, "full_name")
+        .unwrap_or_else(|| format!("{}/{}", owner, name));
     let html_url = json_get_string(&created.body, "html_url")
         .unwrap_or_else(|| format!("https://github.com/{}", full_name));
-    let default_branch =
+    let mut default_branch =
         json_get_string(&created.body, "default_branch").unwrap_or_else(|| "main".into());
+    if let Some(desired) = desired_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        if !default_branch.eq_ignore_ascii_case(desired) {
+            rename_repo_branch(token, &full_name, &default_branch, desired).map_err(|e| {
+                format!(
+                    "仓库「{}」已经创建，但把默认分支从「{}」改成「{}」失败：{}",
+                    full_name, default_branch, desired, e
+                )
+            })?;
+            default_branch = desired.to_string();
+        }
+    }
     Ok(RepoInfo {
         full_name,
         html_url,
         default_branch,
     })
+}
+
+/// 把仓库里的一个分支改名（用于新建仓库后按设置里的默认分支名命名）
+fn rename_repo_branch(
+    token: &str,
+    repo_full_name: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    let base = api_base();
+    let url = format!(
+        "{}/repos/{}/branches/{}/rename",
+        base,
+        repo_full_name,
+        url_encode_component(old_name)
+    );
+    let body = format!("{{\"new_name\":{}}}", json_str(new_name));
+    let res = api_request("POST", &url, Some(token), Some(&body))?;
+    if res.status != 201 && res.status != 200 {
+        return Err(api_fail(res.status, &res.body, "修改默认分支名"));
+    }
+    Ok(())
 }
 
 enum BlobJobSource {
@@ -795,8 +845,8 @@ fn upload_blob_job(
 
 /// 把项目文件一次性提交到新建的空仓库（Git 数据接口：blob → tree → commit → ref）
 ///
-/// 文件数量多时同时上传多个 blob（最多 6 个并发），比逐个文件串行等待快很多；
-/// 文件树里的路径顺序仍按传入的 rels 顺序排列，不受上传完成先后影响。
+/// 文件数量多时同时上传多个 blob（并发数由设置里的「上传并发数」决定，默认最多 6 个并发），
+/// 比逐个文件串行等待快很多；文件树里的路径顺序仍按传入的 rels 顺序排列，不受上传完成先后影响。
 /// root 下按 rels 里的相对路径读取文件；extra_gitignore 是自动生成的 .gitignore 内容（用户没有 .gitignore 时才传）。
 pub fn upload_project_files(
     token: &str,
@@ -806,6 +856,7 @@ pub fn upload_project_files(
     rels: &[String],
     extra_gitignore: Option<&str>,
     cancel: Option<&AtomicBool>,
+    max_workers: usize,
     mut progress: impl FnMut(String),
 ) -> Result<(), String> {
     let mut jobs: Vec<BlobUploadJob> = rels
@@ -828,7 +879,12 @@ pub fn upload_project_files(
         return Err(CANCELLED_ERROR.into());
     }
     let base = api_base();
-    let worker_count = if total <= 3 { 1 } else { total.min(6) };
+    let max_workers = max_workers.clamp(1, 8);
+    let worker_count = if total <= 3 {
+        1
+    } else {
+        total.min(max_workers)
+    };
     let next_idx = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -922,10 +978,7 @@ pub fn upload_project_files(
     }
     progress("正在整理文件目录…".into());
     let tree_body = format!("{{\"tree\":[{}]}}", tree_entries.join(","));
-    let tree_url = format!(
-        "{}/repos/{}/git/trees",
-        base, repo_full_name
-    );
+    let tree_url = format!("{}/repos/{}/git/trees", base, repo_full_name);
     let tree_res = api_request("POST", &tree_url, Some(token), Some(&tree_body))?;
     if tree_res.status != 201 {
         return Err(api_fail(tree_res.status, &tree_res.body, "创建文件目录"));
@@ -943,13 +996,14 @@ pub fn upload_project_files(
         json_str("首次发布：上传项目文件（GitHub 一键发布）"),
         json_str(&tree_sha)
     );
-    let commit_url = format!(
-        "{}/repos/{}/git/commits",
-        base, repo_full_name
-    );
+    let commit_url = format!("{}/repos/{}/git/commits", base, repo_full_name);
     let commit_res = api_request("POST", &commit_url, Some(token), Some(&commit_body))?;
     if commit_res.status != 201 {
-        return Err(api_fail(commit_res.status, &commit_res.body, "生成版本记录"));
+        return Err(api_fail(
+            commit_res.status,
+            &commit_res.body,
+            "生成版本记录",
+        ));
     }
     let commit_sha = json_get_string(&commit_res.body, "sha")
         .ok_or_else(|| "生成版本记录后没拿到编号。".to_string())?;
@@ -961,10 +1015,7 @@ pub fn upload_project_files(
     progress("正在完成发布…".into());
     let branch = branch.trim();
     let branch = if branch.is_empty() { "main" } else { branch };
-    let ref_body = format!(
-        "{{\"sha\":{},\"force\":true}}",
-        json_str(&commit_sha)
-    );
+    let ref_body = format!("{{\"sha\":{},\"force\":true}}", json_str(&commit_sha));
     let ref_url = format!(
         "{}/repos/{}/git/refs/heads/{}",
         base, repo_full_name, branch
@@ -1061,7 +1112,12 @@ fn contents_url(repo_full_name: &str, path: &str) -> String {
     if encoded.is_empty() {
         format!("{}/repos/{}/contents", api_base(), repo_full_name)
     } else {
-        format!("{}/repos/{}/contents/{}", api_base(), repo_full_name, encoded)
+        format!(
+            "{}/repos/{}/contents/{}",
+            api_base(),
+            repo_full_name,
+            encoded
+        )
     }
 }
 
@@ -1072,7 +1128,12 @@ fn parse_github_time(s: &str) -> Option<i64> {
         return None;
     }
     let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b't' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let y: i64 = s[0..4].parse().ok()?;
@@ -1133,10 +1194,7 @@ pub fn get_path_last_commit_time(
         return Ok(None);
     };
     // 优先用提交者时间 committer.date，读不到再用 author.date
-    let after_commit = obj
-        .find("\"commit\"")
-        .map(|i| &obj[i..])
-        .unwrap_or(obj);
+    let after_commit = obj.find("\"commit\"").map(|i| &obj[i..]).unwrap_or(obj);
     let after_committer = after_commit
         .find("\"committer\"")
         .map(|i| &after_commit[i..])
@@ -1172,7 +1230,11 @@ pub fn get_repo_dir(
         if res.status == 404 {
             return Err(format!(
                 "找不到仓库里的文件夹「{}」。请确认仓库还在、文件夹没有被删掉。",
-                if path.trim().is_empty() { "根目录" } else { path }
+                if path.trim().is_empty() {
+                    "根目录"
+                } else {
+                    path
+                }
             ));
         }
         return Err(api_fail(res.status, &res.body, "读取仓库文件列表"));
@@ -1219,7 +1281,10 @@ fn parse_tree_paths(body: &str) -> Vec<String> {
     while let Some(rel) = body[pos..].find("\"path\"") {
         let idx = pos + rel;
         let after = body[idx + "\"path\"".len()..].trim_start();
-        let path = match after.strip_prefix(':').and_then(|r| parse_json_string(r.trim_start())) {
+        let path = match after
+            .strip_prefix(':')
+            .and_then(|r| parse_json_string(r.trim_start()))
+        {
             Some(p) => p,
             None => {
                 pos = idx + "\"path\"".len();
@@ -1244,7 +1309,11 @@ pub fn list_repo_file_paths(
     repo_full_name: &str,
     branch: &str,
 ) -> Result<std::collections::HashSet<String>, String> {
-    let b = if branch.trim().is_empty() { "main" } else { branch.trim() };
+    let b = if branch.trim().is_empty() {
+        "main"
+    } else {
+        branch.trim()
+    };
     let url = format!(
         "{}/repos/{}/git/trees/{}?recursive=1",
         api_base(),
@@ -1313,7 +1382,10 @@ fn parse_tree_files(body: &str) -> Vec<RepoTreeFile> {
     while let Some(rel) = body[pos..].find("\"path\"") {
         let idx = pos + rel;
         let after = body[idx + "\"path\"".len()..].trim_start();
-        let path = match after.strip_prefix(':').and_then(|r| parse_json_string(r.trim_start())) {
+        let path = match after
+            .strip_prefix(':')
+            .and_then(|r| parse_json_string(r.trim_start()))
+        {
             Some(p) => p,
             None => {
                 pos = idx + "\"path\"".len();
@@ -1354,7 +1426,11 @@ pub fn get_repo_tree_files(
     repo_full_name: &str,
     branch: &str,
 ) -> Result<std::collections::HashMap<String, RepoTreeFile>, String> {
-    let b = if branch.trim().is_empty() { "main" } else { branch.trim() };
+    let b = if branch.trim().is_empty() {
+        "main"
+    } else {
+        branch.trim()
+    };
     let url = format!(
         "{}/repos/{}/git/trees/{}?recursive=1",
         api_base(),
@@ -1460,7 +1536,11 @@ pub fn get_branch_commit(
     repo_full_name: &str,
     branch: &str,
 ) -> Result<(String, String), String> {
-    let b = if branch.trim().is_empty() { "main" } else { branch.trim() };
+    let b = if branch.trim().is_empty() {
+        "main"
+    } else {
+        branch.trim()
+    };
     let ref_url = format!(
         "{}/repos/{}/git/ref/heads/{}",
         api_base(),
@@ -1514,7 +1594,11 @@ pub fn commit_blobs(
     if entries.is_empty() {
         return Err("没有要提交的文件。".into());
     }
-    let b = if branch.trim().is_empty() { "main" } else { branch.trim() };
+    let b = if branch.trim().is_empty() {
+        "main"
+    } else {
+        branch.trim()
+    };
     let (parent, base_tree) = get_branch_commit(token, repo_full_name, b)?;
     let items: Vec<String> = entries
         .iter()
@@ -1548,7 +1632,11 @@ pub fn commit_blobs(
     let commit_url = format!("{}/repos/{}/git/commits", api_base(), repo_full_name);
     let commit_res = api_request("POST", &commit_url, Some(token), Some(&commit_body))?;
     if commit_res.status != 201 {
-        return Err(api_fail(commit_res.status, &commit_res.body, "生成版本记录"));
+        return Err(api_fail(
+            commit_res.status,
+            &commit_res.body,
+            "生成版本记录",
+        ));
     }
     let commit_sha = json_get_string(&commit_res.body, "sha")
         .ok_or_else(|| "生成版本记录后没拿到编号。".to_string())?;
@@ -1578,7 +1666,11 @@ pub fn commit_deletions(
     if paths.is_empty() {
         return Err("没有要删除的文件。".into());
     }
-    let b = if branch.trim().is_empty() { "main" } else { branch.trim() };
+    let b = if branch.trim().is_empty() {
+        "main"
+    } else {
+        branch.trim()
+    };
     let (parent, base_tree) = get_branch_commit(token, repo_full_name, b)?;
     let items: Vec<String> = paths
         .iter()
@@ -1597,7 +1689,11 @@ pub fn commit_deletions(
     let tree_url = format!("{}/repos/{}/git/trees", api_base(), repo_full_name);
     let tree_res = api_request("POST", &tree_url, Some(token), Some(&tree_body))?;
     if tree_res.status != 201 {
-        return Err(api_fail(tree_res.status, &tree_res.body, "创建删除后的文件目录"));
+        return Err(api_fail(
+            tree_res.status,
+            &tree_res.body,
+            "创建删除后的文件目录",
+        ));
     }
     let tree_sha = json_get_string(&tree_res.body, "sha")
         .ok_or_else(|| "创建删除后的文件目录后没拿到编号。".to_string())?;
@@ -1611,7 +1707,11 @@ pub fn commit_deletions(
     let commit_url = format!("{}/repos/{}/git/commits", api_base(), repo_full_name);
     let commit_res = api_request("POST", &commit_url, Some(token), Some(&commit_body))?;
     if commit_res.status != 201 {
-        return Err(api_fail(commit_res.status, &commit_res.body, "生成删除版本记录"));
+        return Err(api_fail(
+            commit_res.status,
+            &commit_res.body,
+            "生成删除版本记录",
+        ));
     }
     let commit_sha = json_get_string(&commit_res.body, "sha")
         .ok_or_else(|| "生成删除版本记录后没拿到编号。".to_string())?;
@@ -1684,7 +1784,8 @@ pub fn get_repo_file(
     }
     let bytes = base64_decode(&b64)?;
     let content = String::from_utf8(bytes).map_err(|_| {
-        "这是二进制文件（比如图片、exe），不能用文字编辑器修改；可以用「上传文件…」覆盖替换它。".to_string()
+        "这是二进制文件（比如图片、exe），不能用文字编辑器修改；可以用「上传文件…」覆盖替换它。"
+            .to_string()
     })?;
     Ok(RepoFileContent {
         sha: json_get_string(&res.body, "sha").unwrap_or_default(),
@@ -1706,11 +1807,19 @@ pub fn put_repo_file(
     if path.is_empty() {
         return Err("文件名不能为空。".into());
     }
-    if path.ends_with('/') || path.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+    if path.ends_with('/')
+        || path
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+    {
         return Err("文件路径格式不对，例如应该写 src/main.rs。".into());
     }
     let url = contents_url(repo_full_name, path);
-    let branch = if branch.trim().is_empty() { "main" } else { branch.trim() };
+    let branch = if branch.trim().is_empty() {
+        "main"
+    } else {
+        branch.trim()
+    };
     let mut body = format!(
         "{{\"message\":{},\"content\":{},\"branch\":{}",
         json_str(message.trim()),
@@ -1755,7 +1864,11 @@ pub fn delete_repo_file(
     message: &str,
 ) -> Result<(), String> {
     let url = contents_url(repo_full_name, path);
-    let branch = if branch.trim().is_empty() { "main" } else { branch.trim() };
+    let branch = if branch.trim().is_empty() {
+        "main"
+    } else {
+        branch.trim()
+    };
     let body = format!(
         "{{\"message\":{},\"sha\":{},\"branch\":{}}}",
         json_str(message.trim()),
@@ -1812,11 +1925,7 @@ pub fn latest_release_summary(
     token: &str,
     repo_full_name: &str,
 ) -> Result<Option<LatestReleaseSummary>, String> {
-    let url = format!(
-        "{}/repos/{}/releases/latest",
-        api_base(),
-        repo_full_name
-    );
+    let url = format!("{}/repos/{}/releases/latest", api_base(), repo_full_name);
     let res = api_request("GET", &url, Some(token), None)?;
     match res.status {
         200 => {
@@ -1836,7 +1945,6 @@ pub fn latest_release_summary(
         _ => Err(api_fail(res.status, &res.body, "读取最新 Release")),
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // 软件自身的版本更新：读取 Allezs/RepoPilot 的 Releases，并下载最新安装包
@@ -1994,7 +2102,8 @@ fn skip_json_value_bytes(bytes: &[u8], mut i: usize) -> usize {
             i
         }
         _ => {
-            while i < len && bytes[i] != b',' && bytes[i] != b'}' && !bytes[i].is_ascii_whitespace() {
+            while i < len && bytes[i] != b',' && bytes[i] != b'}' && !bytes[i].is_ascii_whitespace()
+            {
                 i += 1;
             }
             i
@@ -2124,11 +2233,7 @@ fn parse_app_release(body: &str) -> Option<AppRelease> {
 /// 检查软件自己的公开仓库最新 Release 是否比当前版本新。
 /// 不需要登录（公开仓库匿名可读）；没有新版本或还没发布过 Release 时返回 None。
 pub fn check_app_update() -> Result<Option<AppUpdateInfo>, String> {
-    let url = format!(
-        "{}/repos/{}/releases/latest",
-        api_base(),
-        APP_UPDATE_REPO
-    );
+    let url = format!("{}/repos/{}/releases/latest", api_base(), APP_UPDATE_REPO);
     let res = api_request("GET", &url, None, None)?;
     if res.status == 404 {
         return Ok(None);
@@ -2173,8 +2278,7 @@ where
     use std::process::Stdio;
 
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建更新文件夹：{}", e))?;
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建更新文件夹：{}", e))?;
     }
     let _ = fs::remove_file(dest);
 
@@ -2271,7 +2375,9 @@ where
         let actual = sha256_file_hex(dest, "新版本安装包")?;
         if actual != expected {
             let _ = fs::remove_file(dest);
-            return Err("下载文件的 SHA-256 校验值不对，文件可能不完整，已删除损坏的文件，请重试。".into());
+            return Err(
+                "下载文件的 SHA-256 校验值不对，文件可能不完整，已删除损坏的文件，请重试。".into(),
+            );
         }
     }
     let mut magic = [0u8; 2];
@@ -2281,7 +2387,9 @@ where
         .unwrap_or(false);
     if !ok_magic {
         let _ = fs::remove_file(dest);
-        return Err("下载到的文件不是 Windows 程序，请稍后重试，或打开 Release 页面手动下载。".into());
+        return Err(
+            "下载到的文件不是 Windows 程序，请稍后重试，或打开 Release 页面手动下载。".into(),
+        );
     }
     progress(actual_size);
     Ok(())
@@ -2297,7 +2405,11 @@ pub fn create_release(
 ) -> Result<ReleaseInfo, String> {
     let tag = validate_release_tag(tag)?;
     let title = title.trim();
-    let title = if title.is_empty() { tag.as_str() } else { title };
+    let title = if title.is_empty() {
+        tag.as_str()
+    } else {
+        title
+    };
     let base = api_base();
     let url = format!("{}/repos/{}/releases", base, repo_full_name);
     let body = format!(
@@ -2309,7 +2421,9 @@ pub fn create_release(
     let res = api_request("POST", &url, Some(token), Some(&body))?;
     if res.status != 201 {
         let lower = res.body.to_lowercase();
-        if res.status == 422 && (lower.contains("already_exists") || lower.contains("already exists")) {
+        if res.status == 422
+            && (lower.contains("already_exists") || lower.contains("already exists"))
+        {
             return Err(format!(
                 "版本标签「{}」已经发布过了，请换一个版本号再试（比如把最后一位加 1）。",
                 tag
@@ -2360,8 +2474,8 @@ where
 {
     use std::process::Stdio;
 
-    let meta = fs::metadata(file_path)
-        .map_err(|e| format!("读不到安装包「{}」：{}", file_name, e))?;
+    let meta =
+        fs::metadata(file_path).map_err(|e| format!("读不到安装包「{}」：{}", file_name, e))?;
     if !meta.is_file() {
         return Err(format!("「{}」不是文件，不能作为附件上传。", file_name));
     }
@@ -2374,7 +2488,12 @@ where
 
     let base_url = upload_url.split('{').next().unwrap_or(upload_url).trim();
     let sep = if base_url.contains('?') { '&' } else { '?' };
-    let url = format!("{}{}name={}", base_url, sep, url_encode_component(file_name));
+    let url = format!(
+        "{}{}name={}",
+        base_url,
+        sep,
+        url_encode_component(file_name)
+    );
 
     let cfg_path = temp_path("hdr");
     let cfg = format!(
@@ -2425,7 +2544,10 @@ where
         Err(e) => {
             cleanup();
             if e.kind() == std::io::ErrorKind::NotFound {
-                return Err("系统里找不到 curl.exe，无法上传安装包。请使用 Windows 10 或 Windows 11。".into());
+                return Err(
+                    "系统里找不到 curl.exe，无法上传安装包。请使用 Windows 10 或 Windows 11。"
+                        .into(),
+                );
             }
             return Err(format!("无法启动安装包上传：{}", e));
         }
@@ -2444,9 +2566,8 @@ where
     let total_size = meta.len();
     let feeder = std::thread::spawn(move || -> Result<(), String> {
         use std::io::{Read, Write};
-        let mut f = fs::File::open(&path_owned).map_err(|e| {
-            format!("读不到安装包「{}」：{}", fname_for_feed, e)
-        })?;
+        let mut f = fs::File::open(&path_owned)
+            .map_err(|e| format!("读不到安装包「{}」：{}", fname_for_feed, e))?;
         let mut buf = vec![0u8; 64 * 1024];
         let mut sent: u64 = 0;
         loop {
@@ -2457,9 +2578,9 @@ where
             {
                 return Err(CANCELLED_ERROR.to_string());
             }
-            let n = f.read(&mut buf).map_err(|e| {
-                format!("读取安装包「{}」失败：{}", fname_for_feed, e)
-            })?;
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| format!("读取安装包「{}」失败：{}", fname_for_feed, e))?;
             if n == 0 {
                 break;
             }
@@ -2537,7 +2658,11 @@ where
         if status == 404 {
             return Err("Release 已经不存在了，请重新发布一次。".into());
         }
-        return Err(api_fail(status, &body, &format!("上传安装包 {}", file_name)));
+        return Err(api_fail(
+            status,
+            &body,
+            &format!("上传安装包 {}", file_name),
+        ));
     }
     Ok(json_get_string(&body, "browser_download_url").unwrap_or_default())
 }
@@ -2657,10 +2782,7 @@ fn parse_release_records(body: &str) -> Vec<ReleaseRecord> {
 }
 
 /// 读取仓库里已有的 Release 和其中的附件（最多读最近 500 个 Release，通常一页就够）。
-fn list_release_records(
-    token: &str,
-    repo_full_name: &str,
-) -> Result<Vec<ReleaseRecord>, String> {
+fn list_release_records(token: &str, repo_full_name: &str) -> Result<Vec<ReleaseRecord>, String> {
     let mut all = Vec::new();
     for page in 1..=5usize {
         let url = format!(
@@ -2699,16 +2821,14 @@ fn normalize_sha256_digest(raw: &str) -> Option<String> {
 }
 
 const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-    0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
 struct Sha256 {
@@ -2722,8 +2842,8 @@ impl Sha256 {
     fn new() -> Self {
         Self {
             state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -2822,7 +2942,12 @@ impl Sha256 {
             self.compress(&block);
             self.buf_len = 0;
         }
-        for b in self.buf.iter_mut().skip(self.buf_len).take(56 - self.buf_len) {
+        for b in self
+            .buf
+            .iter_mut()
+            .skip(self.buf_len)
+            .take(56 - self.buf_len)
+        {
             *b = 0;
         }
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
@@ -2850,8 +2975,7 @@ fn sha256_bytes_hex(data: &[u8]) -> String {
 
 fn sha256_file_hex(path: &std::path::Path, display: &str) -> Result<String, String> {
     use std::io::Read;
-    let mut f = fs::File::open(path)
-        .map_err(|e| format!("读不到附件「{}」：{}", display, e))?;
+    let mut f = fs::File::open(path).map_err(|e| format!("读不到附件「{}」：{}", display, e))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -2883,9 +3007,12 @@ pub fn check_release_duplicates(
     let releases = list_release_records(token, repo_full_name)?;
     let releases_checked = releases.len();
     let any_digest = releases.iter().any(|r| {
-        r.assets
-            .iter()
-            .any(|a| a.digest.as_deref().and_then(normalize_sha256_digest).is_some())
+        r.assets.iter().any(|a| {
+            a.digest
+                .as_deref()
+                .and_then(normalize_sha256_digest)
+                .is_some()
+        })
     });
     if releases.iter().all(|r| r.assets.is_empty()) {
         return Ok(ReleaseDuplicateReport {
@@ -2902,8 +3029,7 @@ pub fn check_release_duplicates(
     }
     let mut locals = Vec::new();
     for (label, path) in files {
-        let meta = fs::metadata(path)
-            .map_err(|e| format!("读不到附件「{}」：{}", label, e))?;
+        let meta = fs::metadata(path).map_err(|e| format!("读不到附件「{}」：{}", label, e))?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -2926,10 +3052,7 @@ pub fn check_release_duplicates(
         for rel in &releases {
             for asset in &rel.assets {
                 let same_name = asset.name.eq_ignore_ascii_case(&local.name);
-                let asset_digest = asset
-                    .digest
-                    .as_deref()
-                    .and_then(normalize_sha256_digest);
+                let asset_digest = asset.digest.as_deref().and_then(normalize_sha256_digest);
                 let kind = match (asset_digest.as_deref(), local.sha256.as_deref()) {
                     (Some(ad), Some(ld)) => {
                         if ad.eq_ignore_ascii_case(ld) {
@@ -2984,18 +3107,28 @@ mod tests {
     fn json_and_scope_parsing() {
         let body = r#"{"login":"octo-cat","id":1,"name":"Octo \"Cat\"","html_url":"https://github.com/octo-cat"}"#;
         assert_eq!(json_get_string(body, "login").as_deref(), Some("octo-cat"));
-        assert_eq!(json_get_string(body, "name").as_deref(), Some("Octo \"Cat\""));
+        assert_eq!(
+            json_get_string(body, "name").as_deref(),
+            Some("Octo \"Cat\"")
+        );
         assert_eq!(json_get_string(body, "missing"), None);
         // 错误响应里没有 login，不会误当成功
-        assert_eq!(json_get_string(r#"{"message":"Bad credentials"}"#, "login"), None);
+        assert_eq!(
+            json_get_string(r#"{"message":"Bad credentials"}"#, "login"),
+            None
+        );
         assert_eq!(
             json_get_string(r#"{"message":"Bad credentials"}"#, "message").as_deref(),
             Some("Bad credentials")
         );
 
-        let headers = "HTTP/2 200\r\nx-oauth-scopes: repo, read:user\r\nx-ratelimit-limit: 5000\r\n";
+        let headers =
+            "HTTP/2 200\r\nx-oauth-scopes: repo, read:user\r\nx-ratelimit-limit: 5000\r\n";
         assert_eq!(parse_scopes(headers).as_deref(), Some("repo, read:user"));
-        assert_eq!(parse_scopes("HTTP/2 200\r\ncontent-type: application/json\r\n"), None);
+        assert_eq!(
+            parse_scopes("HTTP/2 200\r\ncontent-type: application/json\r\n"),
+            None
+        );
     }
 
     #[test]
@@ -3170,7 +3303,9 @@ mod tests {
                         r#"[{"name":"src","path":"src","type":"dir","sha":"dir1"},{"name":"README.md","path":"README.md","type":"file","size":5,"sha":"f1"}]"#
                             .to_string(),
                     )
-                } else if first.starts_with("GET /repos/me/demo/commits?path=README.md&per_page=1&sha=main ") {
+                } else if first
+                    .starts_with("GET /repos/me/demo/commits?path=README.md&per_page=1&sha=main ")
+                {
                     (
                         200,
                         "OK",
@@ -3185,19 +3320,15 @@ mod tests {
                             .to_string(),
                     )
                 } else if first.starts_with("PUT /repos/me/demo/contents/README.md ") {
-                    (
-                        200,
-                        "OK",
-                        r#"{"content":{"sha":"f2"}}"#.to_string(),
-                    )
+                    (200, "OK", r#"{"content":{"sha":"f2"}}"#.to_string())
                 } else if first.starts_with("DELETE /repos/me/demo/contents/src/old.txt ") {
-                    (
-                        200,
-                        "OK",
-                        r#"{"commit":{"sha":"c2"}}"#.to_string(),
-                    )
+                    (200, "OK", r#"{"commit":{"sha":"c2"}}"#.to_string())
                 } else {
-                    (500, "Internal Server Error", r#"{"message":"unexpected"}"#.to_string())
+                    (
+                        500,
+                        "Internal Server Error",
+                        r#"{"message":"unexpected"}"#.to_string(),
+                    )
                 };
                 let resp = format!(
                     "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3235,6 +3366,7 @@ mod tests {
             &rels,
             Some("# ignore\n"),
             None,
+            6,
             |m| progress.push(m),
         )
         .unwrap();
@@ -3250,7 +3382,9 @@ mod tests {
         assert!(rel.html_url.contains("/releases/tag/v1.0.0"));
         let exe = root.join("demo.exe");
         fs::write(&exe, b"MZfake-exe").unwrap();
-        let download = upload_release_asset("ghp_test", &rel.upload_url, &exe, "demo.exe", |_| {}, None).unwrap();
+        let download =
+            upload_release_asset("ghp_test", &rel.upload_url, &exe, "demo.exe", |_| {}, None)
+                .unwrap();
         assert!(download.contains("demo.exe"));
         let repos = list_user_repos("ghp_test").unwrap();
         assert_eq!(repos.len(), 2);
@@ -3261,7 +3395,10 @@ mod tests {
         assert!(repos[1].private);
         let latest = latest_release_summary("ghp_test", "me/demo").unwrap();
         assert_eq!(latest.as_ref().map(|r| r.tag_name.as_str()), Some("v1.0.0"));
-        assert_eq!(latest.as_ref().map(|r| r.title.as_str()), Some("我的软件 v1.0.0"));
+        assert_eq!(
+            latest.as_ref().map(|r| r.title.as_str()),
+            Some("我的软件 v1.0.0")
+        );
         let dir = get_repo_dir("ghp_test", "me/demo", "", "main").unwrap();
         assert_eq!(dir.len(), 2);
         assert!(dir[0].is_dir);
@@ -3322,7 +3459,9 @@ mod tests {
         assert!(tree.contains("\"path\":\".gitignore\""));
         assert!(tree.contains("\"sha\":\"blob1\""));
         assert!(reqs[6].1.contains("\"tree\":\"tree1\""));
-        assert!(reqs[7].0.starts_with("PATCH /repos/me/demo/git/refs/heads/main "));
+        assert!(reqs[7]
+            .0
+            .starts_with("PATCH /repos/me/demo/git/refs/heads/main "));
         assert!(reqs[7].1.contains("\"sha\":\"commit1\""));
         assert!(reqs[7].1.contains("\"force\":true"));
         // 第 5 步：创建 Release + 上传安装包附件
@@ -3336,14 +3475,26 @@ mod tests {
         assert!(reqs[9].1.contains("MZfake-exe"));
         assert!(reqs[10].0.starts_with("GET /user/repos?"));
         assert!(reqs[10].0.contains("affiliation=owner"));
-        assert!(reqs[11].0.starts_with("GET /repos/me/demo/releases/latest "));
-        assert!(reqs[12].0.starts_with("GET /repos/me/demo/contents?ref=main "));
-        assert!(reqs[13].0.starts_with("GET /repos/me/demo/contents/README.md?ref=main "));
-        assert!(reqs[14].0.starts_with("GET /repos/me/demo/contents/README.md?ref=main "));
-        assert!(reqs[15].0.starts_with("PUT /repos/me/demo/contents/README.md "));
+        assert!(reqs[11]
+            .0
+            .starts_with("GET /repos/me/demo/releases/latest "));
+        assert!(reqs[12]
+            .0
+            .starts_with("GET /repos/me/demo/contents?ref=main "));
+        assert!(reqs[13]
+            .0
+            .starts_with("GET /repos/me/demo/contents/README.md?ref=main "));
+        assert!(reqs[14]
+            .0
+            .starts_with("GET /repos/me/demo/contents/README.md?ref=main "));
+        assert!(reqs[15]
+            .0
+            .starts_with("PUT /repos/me/demo/contents/README.md "));
         assert!(reqs[15].1.contains("\"sha\":\"f1\""));
         assert!(reqs[15].1.contains("\"message\":\"编辑 README\""));
-        assert!(reqs[16].0.starts_with("DELETE /repos/me/demo/contents/src/old.txt "));
+        assert!(reqs[16]
+            .0
+            .starts_with("DELETE /repos/me/demo/contents/src/old.txt "));
         assert!(reqs[16].1.contains("\"sha\":\"d2\""));
     }
 
@@ -3380,7 +3531,11 @@ mod tests {
                     ref_body = body.clone();
                     (200, "OK", r#"{"ref":"refs/heads/main"}"#.to_string())
                 } else {
-                    (500, "Internal Server Error", r#"{"message":"unexpected"}"#.to_string())
+                    (
+                        500,
+                        "Internal Server Error",
+                        r#"{"message":"unexpected"}"#.to_string(),
+                    )
                 };
                 let resp = format!(
                     "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3396,7 +3551,8 @@ mod tests {
         });
 
         std::env::set_var("GHPUB_GITHUB_API", format!("http://127.0.0.1:{}", port));
-        let root = std::env::temp_dir().join(format!("ghpub_parallel_upload_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ghpub_parallel_upload_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("sub")).unwrap();
         let mut rels: Vec<String> = Vec::new();
@@ -3418,6 +3574,7 @@ mod tests {
             &rels,
             None,
             None,
+            6,
             |m| progress.push(m),
         )
         .unwrap();
@@ -3429,7 +3586,11 @@ mod tests {
         // 并发上传完成顺序可能不同，但每个文件都必须有对应 blob，且文件树路径顺序保持和 rels 一致
         for i in 0..file_count {
             let needle = format!("\"path\":\"{}\"", rels[i].replace('\\', "\\\\"));
-            assert!(tree_body.contains(&needle), "missing tree path: {}", rels[i]);
+            assert!(
+                tree_body.contains(&needle),
+                "missing tree path: {}",
+                rels[i]
+            );
         }
         let positions: Vec<usize> = rels
             .iter()
@@ -3450,7 +3611,9 @@ mod tests {
         assert!(blob.starts_with(AUTH_MAGIC));
         // 密文里不能直接搜到明文令牌或用户名
         let raw = &blob[AUTH_MAGIC.len()..];
-        assert!(!blob.windows(b"ghp_secret_token".len()).any(|w| w == b"ghp_secret_token"));
+        assert!(!blob
+            .windows(b"ghp_secret_token".len())
+            .any(|w| w == b"ghp_secret_token"));
         // Windows DPAPI 加密后的内容不是简单 base64/明文
         assert!(!raw.starts_with(b"ghp_"));
         let (token, login) = decode_auth_blob(&blob).expect("DPAPI 应能解密");
@@ -3467,7 +3630,10 @@ mod tests {
     fn tree_paths_parsing() {
         let body = r#"{"sha":"root","truncated":false,"tree":[{"path":"src","mode":"040000","type":"tree","sha":"t0"},{"path":"src/中文 文件.rs","mode":"100644","type":"blob","sha":"b1"},{"path":"README.md","mode":"100644","type":"blob","sha":"b2"}]}"#;
         let paths = parse_tree_paths(body);
-        assert_eq!(paths, vec!["src/中文 文件.rs".to_string(), "README.md".to_string()]);
+        assert_eq!(
+            paths,
+            vec!["src/中文 文件.rs".to_string(), "README.md".to_string()]
+        );
     }
 
     #[test]
@@ -3592,7 +3758,8 @@ mod tests {
                     let _ = stream.write_all(resp.as_bytes());
                     let _ = stream.write_all(&payload);
                 } else {
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
                 }
                 let _ = stream.flush();

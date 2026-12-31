@@ -503,12 +503,19 @@ pub fn sensitive_name_reason(name: &str) -> Option<String> {
     if lower == ".npmrc" || lower == ".pypirc" || lower == ".netrc" || lower == ".git-credentials" {
         return Some("账号登录凭据文件".into());
     }
-    if matches!(ext, "pem" | "key" | "pfx" | "p12" | "keystore" | "jks" | "ppk") {
+    if matches!(
+        ext,
+        "pem" | "key" | "pfx" | "p12" | "keystore" | "jks" | "ppk"
+    ) {
         return Some("证书 / 私钥文件".into());
     }
     let is_ssh_key = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
         .iter()
-        .any(|k| lower == *k || lower.starts_with(&format!("{}.", k)) || lower.starts_with(&format!("{}_", k)));
+        .any(|k| {
+            lower == *k
+                || lower.starts_with(&format!("{}.", k))
+                || lower.starts_with(&format!("{}_", k))
+        });
     if is_ssh_key && !lower.ends_with(".pub") {
         return Some("SSH 私钥".into());
     }
@@ -537,8 +544,7 @@ fn looks_binary(bytes: &[u8]) -> bool {
 /// 是否像一段私钥
 fn has_private_key(text: &str) -> bool {
     // 字面量拆开写，避免扫描本软件自己的源码时误报「疑似包含私钥」
-    text.contains(concat!("-----BEGIN", " "))
-        && text.contains(concat!("PRIVATE KEY", "-----"))
+    text.contains(concat!("-----BEGIN", " ")) && text.contains(concat!("PRIVATE KEY", "-----"))
 }
 
 /// 是否包含 GitHub 令牌（ghp_ / gho_ / ghu_ / ghs_ / ghr_ / github_pat_）
@@ -552,7 +558,11 @@ fn find_github_token(text: &str) -> Option<String> {
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .count();
             if n >= 20 {
-                return Some(format!("{}{}…", p, &tail.chars().take(6).collect::<String>()));
+                return Some(format!(
+                    "{}{}…",
+                    p,
+                    &tail.chars().take(6).collect::<String>()
+                ));
             }
         }
     }
@@ -722,9 +732,7 @@ fn auto_core_reason(rel: &str) -> Option<&'static str> {
         if name.starts_with("readme") {
             return Some("项目说明文件");
         }
-        if name.starts_with("license")
-            || name.starts_with("licence")
-            || name.starts_with("copying")
+        if name.starts_with("license") || name.starts_with("licence") || name.starts_with("copying")
         {
             return Some("开源许可证");
         }
@@ -1052,9 +1060,7 @@ fn walk_dir(w: &mut Walk, dir: &Path, rel_prefix: &str, forced: bool) {
 
         // 本软件放在项目根目录的仓库专属识别文件：只用于关联 GitHub 仓库，不算项目文件，
         // 不上传、不放进跳过清单、也不参与对比
-        if rel_prefix.is_empty()
-            && name.eq_ignore_ascii_case(crate::store::REPO_MARKER_FILE)
-        {
+        if rel_prefix.is_empty() && name.eq_ignore_ascii_case(crate::store::REPO_MARKER_FILE) {
             continue;
         }
 
@@ -1086,9 +1092,7 @@ fn walk_dir(w: &mut Walk, dir: &Path, rel_prefix: &str, forced: bool) {
             }
             // 用户标记了「必须上传」的文件夹（或已经在强制上传的文件夹里面）：整个走一遍，不套用跳过规则
             // （.git 这类版本控制目录永远不强制；点了「取消必须上传」的目录不再强制）
-            if !is_vc
-                && (w.must.contains(&rel) || (forced && !w.unmust.contains(&rel)))
-            {
+            if !is_vc && (w.must.contains(&rel) || (forced && !w.unmust.contains(&rel))) {
                 walk_dir(w, &path, &rel, true);
                 continue;
             }
@@ -1156,7 +1160,15 @@ fn walk_dir(w: &mut Walk, dir: &Path, rel_prefix: &str, forced: bool) {
                 });
                 continue;
             }
-            content_checks(&path, &rel, size, true, false, &mut w.upload, &mut w.warnings);
+            content_checks(
+                &path,
+                &rel,
+                size,
+                true,
+                false,
+                &mut w.upload,
+                &mut w.warnings,
+            );
             continue;
         }
 
@@ -1257,7 +1269,15 @@ fn walk_dir(w: &mut Walk, dir: &Path, rel_prefix: &str, forced: bool) {
         }
 
         // 7. 剩下的都是将上传的文件，再做一次内容检查
-        content_checks(&path, &rel, size, false, false, &mut w.upload, &mut w.warnings);
+        content_checks(
+            &path,
+            &rel,
+            size,
+            false,
+            false,
+            &mut w.upload,
+            &mut w.warnings,
+        );
     }
 }
 
@@ -1533,7 +1553,9 @@ mod tests {
 
     #[test]
     fn gitignore_rules() {
-        let gi = GitIgnore::parse("# 注释\n*.log\n/target_bak/\nsecret_stuff/\n!keep.log\ndocs/private\n");
+        let gi = GitIgnore::parse(
+            "# 注释\n*.log\n/target_bak/\nsecret_stuff/\n!keep.log\ndocs/private\n",
+        );
         assert!(gi.is_ignored("a.log", "a.log", false));
         assert!(gi.is_ignored("sub/a.log", "a.log", false));
         assert!(!gi.is_ignored("keep.log", "keep.log", false)); // ! 取反
@@ -1570,13 +1592,13 @@ mod tests {
         assert!(s[0].starts_with(&w('E', r"\ruanjian")));
         let (n2, _) = find_abs_paths("网址 https://github.com/abc 和 ab:\\nope", 2);
         assert_eq!(n2, 0);
-        let (n3, _) = find_abs_paths(
-            &format!("{} 和 {}", w('A', r"\b"), w('C', r"\Users\me")),
-            2,
-        );
+        let (n3, _) = find_abs_paths(&format!("{} 和 {}", w('A', r"\b"), w('C', r"\Users\me")), 2);
         assert_eq!(n3, 2);
         // 系统公共路径不算隐私，不提醒
-        let (n4, _) = find_abs_paths("C:\\Windows\\Fonts 和 C:\\Program Files\\App 还有 C:\\ProgramData\\x", 2);
+        let (n4, _) = find_abs_paths(
+            "C:\\Windows\\Fonts 和 C:\\Program Files\\App 还有 C:\\ProgramData\\x",
+            2,
+        );
         assert_eq!(n4, 0);
         // 源码里的转义写法 "C:\\Windows\\Fonts" 也不能误报
         let (n5, _) = find_abs_paths(r#"let p = "C:\\Windows\\Fonts";"#, 2);
@@ -1585,10 +1607,7 @@ mod tests {
         let (n6, _) = find_abs_paths(r#"let x = "C:\\";"#, 2);
         assert_eq!(n6, 0);
         // 源码里的私有路径要提醒，且展示时合并反斜杠
-        let (n7, s7) = find_abs_paths(
-            &format!(r#"let p = "{}";"#, w('E', r"\\ruanjian\\demo")),
-            2,
-        );
+        let (n7, s7) = find_abs_paths(&format!(r#"let p = "{}";"#, w('E', r"\\ruanjian\\demo")), 2);
         assert_eq!(n7, 1);
         assert!(s7[0].starts_with(&w('E', r"\ruanjian\demo")));
     }
@@ -1631,18 +1650,18 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("main.py"), "print('hi')\n").unwrap();
-        crate::store::write_repo_marker_if_needed(
-            &base,
-            "Allezs/Demo",
-            "",
-            "main",
-        )
-        .unwrap();
+        crate::store::write_repo_marker_if_needed(&base, "Allezs/Demo", "", "main").unwrap();
 
         let rep = scan(&base).unwrap();
         assert!(rep.upload.iter().any(|f| f.rel == "main.py"));
-        assert!(!rep.upload.iter().any(|f| f.rel == crate::store::REPO_MARKER_FILE));
-        assert!(!rep.skipped.iter().any(|s| s.rel == crate::store::REPO_MARKER_FILE));
+        assert!(!rep
+            .upload
+            .iter()
+            .any(|f| f.rel == crate::store::REPO_MARKER_FILE));
+        assert!(!rep
+            .skipped
+            .iter()
+            .any(|s| s.rel == crate::store::REPO_MARKER_FILE));
         let gi = generate_gitignore(&rep);
         assert!(gi.contains(crate::store::REPO_MARKER_FILE));
         let _ = fs::remove_dir_all(&base);
@@ -1657,7 +1676,11 @@ mod tests {
         fs::write(base.join("src/bin/cli.rs"), "fn main() {}\n").unwrap();
         fs::create_dir_all(base.join("target/debug")).unwrap();
         fs::create_dir_all(base.join("docs")).unwrap();
-        fs::write(base.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n").unwrap();
+        fs::write(
+            base.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
         fs::write(base.join("README.md"), "# demo\n").unwrap();
         fs::write(base.join("src/main.rs"), "fn main() {}\n").unwrap();
         fs::write(base.join("app.exe"), vec![0u8; 32]).unwrap();
@@ -1726,7 +1749,11 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("src")).unwrap();
         fs::create_dir_all(base.join("ignored_dir/sub")).unwrap();
-        fs::write(base.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n").unwrap();
+        fs::write(
+            base.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
         fs::write(base.join("src/main.rs"), "fn main() {}\n").unwrap();
         fs::write(base.join("docs.txt"), "hello\n").unwrap();
         fs::write(base.join("app.exe"), vec![0u8; 32]).unwrap();
@@ -1789,7 +1816,11 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("src")).unwrap();
         fs::create_dir_all(base.join("target/debug")).unwrap();
-        fs::write(base.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n").unwrap();
+        fs::write(
+            base.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
         fs::write(base.join("README.md"), "# demo\n").unwrap();
         fs::write(base.join("LICENSE"), "MIT\n").unwrap();
         fs::write(base.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -1812,9 +1843,18 @@ mod tests {
         assert!(find("安装包.msi").is_none());
         assert!(find("helper.dll").is_none());
         assert!(find("target/debug/demo.exe").is_none());
-        assert!(rep.skipped.iter().any(|s| s.rel == "demo.exe" && s.reason == SkipReason::Executable));
-        assert!(rep.skipped.iter().any(|s| s.rel == "安装包.msi" && s.reason == SkipReason::Executable));
-        assert!(rep.skipped.iter().any(|s| s.rel == "helper.dll" && s.reason == SkipReason::Executable));
+        assert!(rep
+            .skipped
+            .iter()
+            .any(|s| s.rel == "demo.exe" && s.reason == SkipReason::Executable));
+        assert!(rep
+            .skipped
+            .iter()
+            .any(|s| s.rel == "安装包.msi" && s.reason == SkipReason::Executable));
+        assert!(rep
+            .skipped
+            .iter()
+            .any(|s| s.rel == "helper.dll" && s.reason == SkipReason::Executable));
         let gi = generate_gitignore(&rep);
         assert!(gi.contains("/demo.exe"), "{}", gi);
         assert!(gi.contains("/helper.dll"), "{}", gi);
@@ -1827,7 +1867,13 @@ mod tests {
         let rep2 = scan_with(&base, &m).unwrap();
         let readme = rep2.upload.iter().find(|f| f.rel == "README.md").unwrap();
         assert!(!readme.must && !readme.auto);
-        assert!(rep2.upload.iter().find(|f| f.rel == "Cargo.toml").unwrap().must);
+        assert!(
+            rep2.upload
+                .iter()
+                .find(|f| f.rel == "Cargo.toml")
+                .unwrap()
+                .must
+        );
 
         // 3) 手动排除优先于自动标记：README 被排除后不再上传
         let m2 = Marks {
@@ -1859,7 +1905,11 @@ mod tests {
         let base = std::env::temp_dir().join(format!("ghpub_folder_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("assets/sub")).unwrap();
-        fs::write(base.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n").unwrap();
+        fs::write(
+            base.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
         fs::write(base.join("assets/a.txt"), "a\n").unwrap();
         fs::write(base.join("assets/sub/b.txt"), "b\n").unwrap();
         fs::write(base.join("main.rs"), "fn main() {}\n").unwrap();
@@ -1871,7 +1921,11 @@ mod tests {
         };
         let rep = scan_with(&base, &m).unwrap();
         for rel in ["assets/a.txt", "assets/sub/b.txt"] {
-            let f = rep.upload.iter().find(|f| f.rel == rel).unwrap_or_else(|| panic!("{} 应上传", rel));
+            let f = rep
+                .upload
+                .iter()
+                .find(|f| f.rel == rel)
+                .unwrap_or_else(|| panic!("{} 应上传", rel));
             assert!(f.must && !f.auto);
         }
 
@@ -1882,9 +1936,17 @@ mod tests {
             ..Default::default()
         };
         let rep_child = scan_with(&base, &m_child).unwrap();
-        let a = rep_child.upload.iter().find(|f| f.rel == "assets/a.txt").expect("assets/a.txt 应仍在可上传");
+        let a = rep_child
+            .upload
+            .iter()
+            .find(|f| f.rel == "assets/a.txt")
+            .expect("assets/a.txt 应仍在可上传");
         assert!(!a.must && !a.auto, "取消必须上传的文件应回到可上传");
-        let b = rep_child.upload.iter().find(|f| f.rel == "assets/sub/b.txt").expect("assets/sub/b.txt 应上传");
+        let b = rep_child
+            .upload
+            .iter()
+            .find(|f| f.rel == "assets/sub/b.txt")
+            .expect("assets/sub/b.txt 应上传");
         assert!(b.must && !b.auto);
 
         // 取消整个文件夹的必须上传（store 清掉 must 并记 unmust assets）：里面文件都回到可上传
@@ -1899,7 +1961,11 @@ mod tests {
                 .iter()
                 .find(|f| f.rel == rel)
                 .unwrap_or_else(|| panic!("{} 应回到可上传", rel));
-            assert!(!f.must && !f.auto, "{} 取消整个文件夹后不应再是必须上传", rel);
+            assert!(
+                !f.must && !f.auto,
+                "{} 取消整个文件夹后不应再是必须上传",
+                rel
+            );
         }
 
         // 整个文件夹排除：目录整项进「已跳过」（原因：你手动排除了它），里面的文件一个都不上传
