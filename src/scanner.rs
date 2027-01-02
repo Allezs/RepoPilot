@@ -210,6 +210,7 @@ pub enum ProjectKind {
     Python,
     Go,
     DotNet,
+    Android,
     Unknown,
 }
 
@@ -221,6 +222,7 @@ impl ProjectKind {
             ProjectKind::Python => "Python 项目",
             ProjectKind::Go => "Go 项目",
             ProjectKind::DotNet => "C# / .NET 项目",
+            ProjectKind::Android => "Android 项目",
             ProjectKind::Unknown => "普通文件夹",
         }
     }
@@ -809,6 +811,33 @@ fn parse_pyproject_meta(text: &str) -> (Option<String>, Option<String>) {
     (name, version)
 }
 
+/// 从 AndroidManifest.xml 里读取 android:versionName 的版本号
+fn parse_android_manifest_version(text: &str) -> Option<String> {
+    let needle = "android:versionName";
+    let mut from = 0usize;
+    while let Some(pos) = text[from..].find(needle) {
+        let idx = from + pos;
+        from = idx + needle.len();
+        let rest = text[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            continue;
+        };
+        let rest = &rest[quote.len_utf8()..];
+        let Some(end) = rest.find(quote) else {
+            continue;
+        };
+        let value = rest[..end].trim();
+        if !value.is_empty() && !value.starts_with('@') {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
 /// 从 JSON 顶层读一个字符串字段（简易实现，够读 package.json 的 name / version）
 fn json_str_field(text: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\"", key);
@@ -922,8 +951,18 @@ fn detect_project(root: &Path, names: &[String]) -> ProjectInfo {
         }
     }
 
+    if kind == ProjectKind::Unknown && has("androidmanifest.xml") {
+        kind = ProjectKind::Android;
+        if let Ok(text) = fs::read_to_string(root.join("AndroidManifest.xml")) {
+            version = parse_android_manifest_version(&text);
+            if version.is_some() {
+                version_source = Some("AndroidManifest.xml".into());
+            }
+        }
+    }
+
     if kind == ProjectKind::Unknown {
-        // 有些项目把源码放在一个子文件夹里（例如 xxx\rust\Cargo.toml）：往下找一层
+        // 有些项目把源码放在一个子文件夹里（例如 xxx\rust\Cargo.toml、xxx\android\AndroidManifest.xml）：往下找一层
         let mut dirs: Vec<String> = names
             .iter()
             .filter(|n| root.join(n).is_dir())
@@ -961,6 +1000,16 @@ fn detect_project(root: &Path, names: &[String]) -> ProjectInfo {
                     version = json_str_field(&text, "version");
                     if version.is_some() {
                         version_source = Some(format!("{}/package.json", d));
+                    }
+                }
+                break;
+            }
+            if sub_lower.iter().any(|n| n == "androidmanifest.xml") {
+                kind = ProjectKind::Android;
+                if let Ok(text) = fs::read_to_string(sub.join("AndroidManifest.xml")) {
+                    version = parse_android_manifest_version(&text);
+                    if version.is_some() {
+                        version_source = Some(format!("{}/AndroidManifest.xml", d));
                     }
                 }
                 break;
@@ -1574,6 +1623,22 @@ mod tests {
         .unwrap();
         let (v2, _) = read_local_project_version(&dir).unwrap();
         assert_eq!(v2, "2.0.0");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_android_manifest_version() {
+        let dir = std::env::temp_dir().join(format!("repopilot-android-version-{}", std::process::id()));
+        let android = dir.join("android");
+        fs::create_dir_all(&android).unwrap();
+        fs::write(
+            android.join("AndroidManifest.xml"),
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest package=\"com.demo.app\" android:versionCode=\"79\" android:versionName=\"1.31.22\">\n</manifest>\n",
+        )
+        .unwrap();
+        let (v, source) = read_local_project_version(&dir).unwrap();
+        assert_eq!(v, "1.31.22");
+        assert_eq!(source, "android/AndroidManifest.xml");
         let _ = fs::remove_dir_all(&dir);
     }
 

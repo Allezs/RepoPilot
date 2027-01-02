@@ -72,6 +72,7 @@ struct ApiResult {
     retry_after: Option<u64>,
     rate_limit_remaining: Option<u32>,
     rate_limit_reset: Option<i64>,
+    location: Option<String>,
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -475,6 +476,7 @@ fn api_request(
         .and_then(|v| v.trim().parse::<u32>().ok());
     let rate_limit_reset = parse_header_value(&headers, "x-ratelimit-reset")
         .and_then(|v| v.trim().parse::<i64>().ok());
+    let location = parse_header_value(&headers, "location");
     cleanup_files(&cleanup);
     if status >= 400 {
         let path = url_path_no_query(url);
@@ -498,6 +500,7 @@ fn api_request(
         retry_after,
         rate_limit_remaining,
         rate_limit_reset,
+        location,
     })
 }
 
@@ -1222,6 +1225,57 @@ pub fn get_repo_info(token: &str, repo_full_name: &str) -> Result<Option<RepoInf
     }
 }
 
+/// 解释 GET /repos/{owner}/{name} 的返回：
+/// - Ok(Some(true))：这个仓库名当前确实存在同名仓库
+/// - Ok(Some(false))：不存在（404，或只是仓库改名后旧名字的 301 跳转）
+/// - Ok(None)：其他异常状态，由调用方转成错误提示
+///
+/// GitHub 仓库改名后，访问旧名字会返回 301 并跳到新仓库；如果跳转后的 full_name
+/// 已经不是当前请求的名字，说明只是旧名字的自动跳转，不能算同名仓库已存在。
+fn repo_lookup_exists(
+    token: &str,
+    owner: &str,
+    name: &str,
+    res: &ApiResult,
+) -> Result<Option<bool>, String> {
+    match res.status {
+        200 => Ok(Some(true)),
+        404 => Ok(Some(false)),
+        301 | 302 | 303 | 307 | 308 => {
+            let target_url = json_get_string(&res.body, "url")
+                .filter(|u| !u.trim().is_empty())
+                .or_else(|| res.location.clone().filter(|u| !u.trim().is_empty()));
+            let Some(target_url) = target_url else {
+                return Ok(Some(false));
+            };
+            let target = api_request_retry("GET", &target_url, Some(token), None, None)?;
+            if target.status == 200 {
+                let expected = format!("{}/{}", owner.trim(), name.trim());
+                let full = json_get_string(&target.body, "full_name").unwrap_or_default();
+                Ok(Some(
+                    !full.trim().is_empty() && full.trim().eq_ignore_ascii_case(&expected),
+                ))
+            } else if target.status == 404 {
+                Ok(Some(false))
+            } else {
+                Err(api_fail_result(&target, "检查同名仓库"))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 检查指定账号下是否已经存在同名仓库（GitHub 仓库名不区分大小写）。
+/// 返回 Ok(true) 表示已存在，Ok(false) 表示可以使用这个仓库名。
+pub fn repo_name_exists(token: &str, owner: &str, name: &str) -> Result<bool, String> {
+    let url = format!("{}/repos/{}/{}", api_base(), owner, name);
+    let res = api_request_retry("GET", &url, Some(token), None, None)?;
+    match repo_lookup_exists(token, owner, name, &res)? {
+        Some(exists) => Ok(exists),
+        None => Err(api_fail_result(&res, "检查同名仓库")),
+    }
+}
+
 fn api_fail(status: u16, body: &str, action: &str) -> String {
     let msg = json_get_string(body, "message").unwrap_or_default();
     let lower = msg.to_lowercase();
@@ -1386,15 +1440,15 @@ pub fn create_repo_with_branch(
     let name = validate_repo_name(name)?;
     let check_url = format!("{}/repos/{}/{}", base, owner, name);
     let check = api_request("GET", &check_url, Some(token), None)?;
-    match check.status {
-        200 => {
+    match repo_lookup_exists(token, owner, &name, &check)? {
+        Some(true) => {
             return Err(format!(
                 "你的 GitHub 账号里已经有叫「{}」的仓库了，请换一个仓库名（比如在后面加 -app）。",
                 name
             ));
         }
-        404 => {}
-        _ => return Err(api_fail(check.status, &check.body, "检查仓库名")),
+        Some(false) => {}
+        None => return Err(api_fail(check.status, &check.body, "检查仓库名")),
     }
 
     let mut body = format!(
@@ -1774,9 +1828,28 @@ pub fn upload_project_files(
     );
     let ref_res = api_request_retry("PATCH", &ref_url, Some(token), Some(&ref_body), cancel)?;
     if ref_res.status != 200 {
-        let e = api_fail_result(&ref_res, "更新分支");
-        diag::log("上传", &format!("更新分支失败：{}", e));
-        return Err(e);
+        // 强制上传到一个刚创建、还没有任何提交的空仓库时，默认分支可能还不存在：改为新建分支引用
+        let lower_body = ref_res.body.to_lowercase();
+        if ref_res.status == 422 && lower_body.contains("reference does not exist") {
+            diag::log("上传", &format!("分支 {} 还不存在，改为新建分支引用", branch));
+            let create_url = format!("{}/repos/{}/git/refs", base, repo_full_name);
+            let create_body = format!(
+                "{{\"ref\":{},\"sha\":{}}}",
+                json_str(&format!("refs/heads/{}", branch)),
+                json_str(&commit_sha)
+            );
+            let create_res =
+                api_request_retry("POST", &create_url, Some(token), Some(&create_body), cancel)?;
+            if create_res.status != 201 {
+                let e = api_fail_result(&create_res, "创建分支");
+                diag::log("上传", &format!("创建分支失败：{}", e));
+                return Err(e);
+            }
+        } else {
+            let e = api_fail_result(&ref_res, "更新分支");
+            diag::log("上传", &format!("更新分支失败：{}", e));
+            return Err(e);
+        }
     }
     // 整个仓库真正提交成功后，才删掉本机的断点记录
     remove_upload_checkpoint();
@@ -4421,6 +4494,7 @@ mod tests {
             retry_after: None,
             rate_limit_remaining: None,
             rate_limit_reset: None,
+            location: None,
         };
         assert_eq!(retry_wait_secs(&res_500, 0), Some(1));
         assert!(api_fail_result(&res_500, "上传文件").contains("服务器暂时出错"));
@@ -4433,6 +4507,7 @@ mod tests {
             retry_after: Some(5),
             rate_limit_remaining: None,
             rate_limit_reset: None,
+            location: None,
         };
         assert_eq!(retry_wait_secs(&res_429, 0), Some(5));
         assert!(api_fail_result(&res_429, "上传文件").contains("5 秒"));
@@ -4445,6 +4520,7 @@ mod tests {
             retry_after: None,
             rate_limit_remaining: Some(0),
             rate_limit_reset: Some(now_unix_secs() + 600),
+            location: None,
         };
         // 等待 Reset 太久时不在后台死等，而是返回明确提示
         assert_eq!(retry_wait_secs(&res_primary, 0), None);
@@ -5042,6 +5118,55 @@ mod tests {
         other_repo.asset.as_mut().unwrap().download_url =
             "https://github.com/other/RepoPilot/releases/download/v9.9.9/RepoPilot.exe".into();
         assert!(validate_update_source(&other_repo).is_err());
+    }
+
+    #[test]
+    fn repo_name_check_treats_renamed_redirect_as_not_exists() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (head, _body) = read_http(&mut stream);
+                let first = head.lines().next().unwrap_or("");
+                if i == 0 && first.starts_with("GET /repos/Allezs/PalmDeck ") {
+                    let body = format!(
+                        "{{\"message\":\"Moved Permanently\",\"url\":\"http://127.0.0.1:{}/repositories/1521112088\"}}",
+                        port
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 301 Moved Permanently\r\nContent-Type: application/json\r\nLocation: http://127.0.0.1:{}/repositories/1521112088\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        port,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if i == 1 && first.starts_with("GET /repositories/1521112088 ") {
+                    let body = r#"{"name":"PalmDeck-Windows","full_name":"Allezs/PalmDeck-Windows"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        std::env::set_var("GHPUB_GITHUB_API", format!("http://127.0.0.1:{}", port));
+        let exists = repo_name_exists("ghp_test_token", "Allezs", "PalmDeck").unwrap();
+        assert!(!exists, "旧名字重定向到改名后的仓库时不应判定为同名仓库已存在");
+        std::env::remove_var("GHPUB_GITHUB_API");
+        server.join().unwrap();
     }
 
     #[test]

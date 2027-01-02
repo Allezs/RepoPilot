@@ -1033,6 +1033,22 @@ struct App {
     publish_cancel: Option<Arc<AtomicBool>>,
     /// 第 4 步上传前检查结果（进入页面或点击上传时重新计算）
     publish_preflight: Option<UploadPreflight>,
+    /// 第 4 步「同名仓库检测」：正在检测的仓库全名（小写 owner/name）
+    repo_check_requested_key: String,
+    /// 名字改动后等待一小段时间再检测，避免每输入一个字符就发一次请求
+    repo_check_pending_key: String,
+    repo_check_pending_at: Option<Instant>,
+    repo_check_busy: bool,
+    /// 已经完成检测的仓库全名（小写）及结果：Ok(true)=已存在，Ok(false)=不存在
+    repo_check_done_key: String,
+    repo_check_exists: Option<bool>,
+    repo_check_error: Option<String>,
+    repo_check_tx: Sender<(String, Result<bool, String>)>,
+    repo_check_rx: Receiver<(String, Result<bool, String>)>,
+    /// 第 4 步：用户明确勾选「强制上传到同名仓库」
+    force_upload_existing: bool,
+    /// 这一次上传是不是强制的（用于成功提示文案）
+    publish_was_force: bool,
     /// 第 4 步上传失败时记录的失败文件、已完成数量和总文件数
     publish_failed_file: Option<String>,
     publish_remaining_files: Vec<String>,
@@ -1162,7 +1178,12 @@ struct App {
     edit_notice: Option<String>,
     /// 需要自动消失的提示：(提示文字, 到期时间)，用于删除成功、上传成功等提示 5 秒后消失
     edit_notice_timer: Option<(String, Instant)>,
+    #[allow(dead_code)]
     edit_delete_pending: Option<String>,
+    /// 「编辑仓库文件」列表里勾选的文件/文件夹路径（按 path 保存）
+    edit_checked: HashSet<String>,
+    /// 批量删除前的确认提示是否展开
+    edit_bulk_delete_confirm: bool,
     edit_new_name: String,
     edit_tx: Sender<EditMsg>,
     edit_rx: Receiver<EditMsg>,
@@ -1267,6 +1288,7 @@ impl App {
         };
         let auto_verify_login = !saved_token.is_empty();
         let (publish_tx, publish_rx) = channel();
+        let (repo_check_tx, repo_check_rx) = channel();
         let (release_tx, release_rx) = channel();
         let (release_dup_tx, release_dup_rx) = channel();
         let (release_list_tx, release_list_rx) = channel();
@@ -1357,6 +1379,17 @@ impl App {
             publish_rx,
             publish_cancel: None,
             publish_preflight: None,
+            repo_check_requested_key: String::new(),
+            repo_check_pending_key: String::new(),
+            repo_check_pending_at: None,
+            repo_check_busy: false,
+            repo_check_done_key: String::new(),
+            repo_check_exists: None,
+            repo_check_error: None,
+            repo_check_tx,
+            repo_check_rx,
+            force_upload_existing: false,
+            publish_was_force: false,
             publish_failed_file: None,
             publish_remaining_files: Vec::new(),
             publish_upload_done: 0,
@@ -1462,6 +1495,8 @@ impl App {
             edit_notice: None,
             edit_notice_timer: None,
             edit_delete_pending: None,
+            edit_checked: HashSet::new(),
+            edit_bulk_delete_confirm: false,
             edit_new_name: String::new(),
             edit_tx,
             edit_rx,
@@ -1801,50 +1836,12 @@ impl App {
     /// 先看上传时保存的「文件夹 → 仓库」关系（忽略用户名变化），再按仓库名/推荐仓库名兜底。
     fn local_root_for_repo(&self, full: &str) -> Option<PathBuf> {
         let rep = self.report.as_ref()?;
-        // 1）优先看本地文件夹里的仓库专属识别文件：读到就直接认定对应关系，最快也最准
-        if let Some(marker) = store::load_repo_marker(&rep.root) {
-            if store::repo_marker_matches(&marker, full) {
-                return Some(rep.root.clone());
-            }
-        }
-        // 2）再看上传时保存的「文件夹 → 仓库」关系（忽略用户名变化）
-        let repo_name = full.split_once('/').map(|(_, n)| n).unwrap_or(full).trim();
-        let repo_key = repo_name_key(repo_name);
-        if repo_key.is_empty() {
-            return None;
-        }
-        let same_repo_hint = |hint: &str| {
-            let key = repo_name_key(hint);
-            !key.is_empty()
-                && (key == repo_key || key.contains(&repo_key) || repo_key.contains(&key))
-        };
-        if let Some(saved) = store::load_repo(&rep.root) {
-            let saved_name = saved
-                .full_name
-                .split_once('/')
-                .map(|(_, n)| n)
-                .unwrap_or(saved.full_name.as_str());
-            if same_repo_hint(saved_name) {
-                return Some(rep.root.clone());
-            }
-        }
-        let folder_name = rep
-            .root
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if same_repo_hint(&folder_name)
-            || same_repo_hint(&rep.project.suggested_repo_name)
-            || rep
-                .project
-                .name
-                .as_deref()
-                .map(&same_repo_hint)
-                .unwrap_or(false)
-        {
-            return Some(rep.root.clone());
-        }
-        None
+        current_local_root_for_repo(
+            &rep.root,
+            full,
+            rep.project.name.as_deref(),
+            &rep.project.suggested_repo_name,
+        )
     }
 
     /// 在后台对比整个本地扫描文件夹和仓库里的同名文件：先用仓库目录树 + 内容 sha 找不同的文件，
@@ -2539,6 +2536,135 @@ impl App {
         });
     }
 
+    /// 批量删除「编辑仓库文件」列表里勾选的文件和文件夹。
+    /// targets 里每项是 (路径, 文件 sha, 是否文件夹)；选中的文件夹会递归收集里面的全部文件一起删除。
+    fn start_delete_edit_selected(
+        &mut self,
+        targets: Vec<(String, String, bool)>,
+        ctx: &egui::Context,
+    ) {
+        if self.edit_working || targets.is_empty() {
+            return;
+        }
+        let Some(full) = self.edit_repo_full_name() else {
+            return;
+        };
+        let token = self.token_input.trim().to_string();
+        if token.is_empty() {
+            self.edit_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let branch = self.edit_branch.clone();
+        let mut dirs: Vec<String> = Vec::new();
+        let mut direct_files: Vec<(String, String)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        for (raw_path, sha, is_dir) in targets {
+            let path = raw_path.trim().trim_matches('/').to_string();
+            if path.is_empty() || !seen_keys.insert(path.to_lowercase()) {
+                continue;
+            }
+            if is_dir {
+                dirs.push(path);
+            } else if !sha.trim().is_empty() {
+                direct_files.push((path, sha));
+            }
+        }
+        if dirs.is_empty() && direct_files.is_empty() {
+            self.edit_error = Some("选中的项里没有可删除的文件。".into());
+            return;
+        }
+        self.edit_mtime_invalidate_paths = direct_files.iter().map(|(p, _)| p.clone()).collect();
+        self.edit_mtime_invalidate_folders = dirs.clone();
+        self.edit_working = true;
+        self.clear_edit_cancel();
+        self.edit_error = None;
+        self.edit_notice = None;
+        self.edit_cancelled_note = None;
+        self.edit_delete_pending = None;
+        self.edit_bulk_delete_confirm = false;
+        self.edit_status = if dirs.is_empty() {
+            "正在准备删除选中的文件…".to_string()
+        } else {
+            format!("正在读取选中的 {} 个文件夹里的文件…", dirs.len())
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.edit_cancel = Some(cancel.clone());
+        self.edit_cancel_requested = false;
+        self.edit_work_kind = EditWorkKind::Delete;
+        let tx = self.edit_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let mut cancel_done = 0usize;
+            let mut cancel_total = 0usize;
+            let res = (|| -> Result<String, String> {
+                // 一次请求读取整个仓库的文件树：选中的文件夹按路径前缀一次收集完里面的全部文件
+                // （不再递归逐个目录、逐个文件发请求），再合并成一次提交删除，速度会快很多。
+                let tree = github::get_repo_tree_files(&token, &full, &branch)
+                    .map_err(|e| format!("读取仓库文件列表失败：{}", e))?;
+                let folder_prefixes: Vec<String> = dirs
+                    .iter()
+                    .map(|d| format!("{}/", d.trim_end_matches('/').to_lowercase()))
+                    .collect();
+                let direct_keys: HashSet<String> =
+                    direct_files.iter().map(|(p, _)| p.to_lowercase()).collect();
+                let mut paths: Vec<String> = tree
+                    .values()
+                    .filter(|f| {
+                        let key = f.path.to_lowercase();
+                        direct_keys.contains(&key)
+                            || folder_prefixes.iter().any(|pre| key.starts_with(pre.as_str()))
+                    })
+                    .map(|f| f.path.clone())
+                    .collect();
+                paths.sort();
+                paths.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+                let total = paths.len();
+                if total == 0 {
+                    return Ok("选中的内容里没有可删除的文件（可能已经在 GitHub 上删掉了，Git 仓库也不保存空文件夹）。".to_string());
+                }
+                // 删除前先导出操作记录（清单 + 时间 + 仓库），导出失败就不删除
+                let log_path = store::write_delete_log(&full, &paths)
+                    .map_err(|e| format!("{}，为安全起见没有执行删除。", e))?;
+                let _ = tx.send(EditMsg::DeleteLog(log_path));
+                ctx2.request_repaint();
+                cancel_total = total;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(github::CANCELLED_ERROR.into());
+                }
+                let _ = tx.send(EditMsg::Progress(format!(
+                    "正在一次性删除选中的 {} 个文件…",
+                    total
+                )));
+                ctx2.request_repaint();
+                let msg = format!("删除选中的 {} 个文件（GitHub 一键发布）", total);
+                github::commit_deletions(&token, &full, &branch, &paths, &msg)?;
+                cancel_done = total;
+                Ok(format!(
+                    "已删除勾选的内容，共删除 {} 个文件（已合并为一次提交，速度更快）。",
+                    total
+                ))
+            })();
+            match res {
+                Ok(msg) => {
+                    let _ = tx.send(EditMsg::Deleted(Ok(msg)));
+                }
+                Err(e) if e == github::CANCELLED_ERROR => {
+                    let _ = tx.send(EditMsg::DeleteCancelled {
+                        done: cancel_done,
+                        total: cancel_total,
+                        folder: None,
+                        single_file: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(EditMsg::Deleted(Err(e)));
+                }
+            }
+            ctx2.request_repaint();
+        });
+    }
+
+    #[allow(dead_code)]
     fn start_delete_edit_file(&mut self, path: String, sha: String, ctx: &egui::Context) {
         if self.edit_working {
             return;
@@ -2594,6 +2720,7 @@ impl App {
     }
 
     /// 删除整个仓库文件夹：逐个删除里面的文件（Git 不保存空文件夹，文件删完文件夹就消失）
+    #[allow(dead_code)]
     fn start_delete_edit_folder(&mut self, folder: String, ctx: &egui::Context) {
         if self.edit_working {
             return;
@@ -4644,12 +4771,49 @@ impl App {
     fn compute_upload_preflight(&self) -> UploadPreflight {
         let mut pf = UploadPreflight::default();
         match github::validate_repo_name(&self.repo_name) {
-            Ok(n) => pf.ok(format!(
-                "仓库名：{} 格式正确（{}/{}）",
-                n,
-                self.github_user.as_deref().unwrap_or("账号"),
-                n
-            )),
+            Ok(n) => {
+                pf.ok(format!(
+                    "仓库名：{} 格式正确（{}/{}）",
+                    n,
+                    self.github_user.as_deref().unwrap_or("账号"),
+                    n
+                ));
+                // 同名仓库检测：GitHub 上已有同名仓库时提前报错，不用等到点上传才失败
+                if let Some(owner) = self.github_user.as_deref() {
+                    let key = format!("{}/{}", owner, n).to_lowercase();
+                    if self.repo_check_done_key == key && !self.repo_check_busy {
+                        if let Some(err) = &self.repo_check_error {
+                            pf.warn(format!(
+                                "同名仓库检测：暂时没能确认账号里是否已有同名仓库（{}），上传时 GitHub 还会再检查一次",
+                                err
+                            ));
+                        } else if self.repo_check_exists == Some(true) {
+                            if self.force_upload_existing {
+                                pf.warn(format!(
+                                    "同名仓库检测：账号「{}」里已经有叫「{}」的仓库；已开启强制上传，将直接覆盖该仓库默认分支上的全部文件和提交历史",
+                                    owner, n
+                                ));
+                            } else {
+                                pf.error(format!(
+                                    "同名仓库检测：账号「{}」里已经有叫「{}」的仓库了，请换一个仓库名（比如在后面加 -app 或 -v2）；如果确定要覆盖它，请在下方勾选「强制上传到同名仓库」",
+                                    owner, n
+                                ));
+                            }
+                        } else if self.repo_check_exists == Some(false) {
+                            pf.ok(format!(
+                                "同名仓库检测：账号「{}」里没有叫「{}」的仓库，这个名字可以使用",
+                                owner, n
+                            ));
+                        } else {
+                            pf.info("同名仓库检测：正在检查 GitHub 上是否已有同名仓库…");
+                        }
+                    } else {
+                        pf.info("同名仓库检测：正在检查 GitHub 上是否已有同名仓库…");
+                    }
+                } else {
+                    pf.info("同名仓库检测：登录 GitHub 后才能检查同名仓库");
+                }
+            }
             Err(e) => pf.error(format!("仓库名：{}", e)),
         }
         let Some(rep) = self.report.as_ref() else {
@@ -4873,6 +5037,7 @@ impl App {
         // 按页面展示顺序固定排列，避免逐项显示时顺序跳动
         let order = [
             "仓库名：",
+            "同名仓库检测：",
             "仓库大小：",
             "令牌状态：",
             "令牌权限：",
@@ -5111,6 +5276,30 @@ impl App {
         pf
     }
 
+    /// 第 4 步：后台检查登录账号里是否已经有同名仓库
+    fn start_repo_name_check(&mut self, owner: String, name: String, ctx: &egui::Context) {
+        let token = self.token_input.trim().to_string();
+        let key = format!("{}/{}", owner, name).to_lowercase();
+        self.repo_check_requested_key = key.clone();
+        self.repo_check_busy = true;
+        self.repo_check_done_key.clear();
+        self.repo_check_exists = None;
+        self.repo_check_error = None;
+        if token.is_empty() {
+            self.repo_check_busy = false;
+            self.repo_check_done_key = key;
+            self.repo_check_error = Some("登录信息没有了，请回到登录页重新登录。".into());
+            return;
+        }
+        let tx = self.repo_check_tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = github::repo_name_exists(&token, &owner, &name);
+            let _ = tx.send((key, res));
+            ctx2.request_repaint();
+        });
+    }
+
     /// 第 4 步：在后台创建仓库并把清单里的文件提交上去
     fn start_publish(&mut self, ctx: &egui::Context) {
         if self.publish_busy {
@@ -5135,6 +5324,12 @@ impl App {
                 return;
             }
         };
+        let current_check_key = format!("{}/{}", user, name).to_lowercase();
+        let force_upload = self.force_upload_existing
+            && self.repo_check_done_key == current_check_key
+            && !self.repo_check_busy
+            && self.repo_check_exists == Some(true);
+        self.force_upload_existing = force_upload;
         let preflight = self.compute_upload_preflight();
         self.publish_preflight = Some(preflight.clone());
         if !preflight.errors.is_empty() {
@@ -5173,6 +5368,7 @@ impl App {
         let history_limit = self.settings.folder_history_max;
 
         self.publish_busy = true;
+        self.publish_was_force = force_upload;
         self.publish_error = None;
         self.publish_url = None;
         self.publish_full_name = None;
@@ -5191,7 +5387,31 @@ impl App {
                 let _ = tx.send(PublishMsg::Progress("正在检查仓库名和上传进度…".into()));
                 let target_full = format!("{}/{}", user, name);
                 let mut resumed = false;
-                let repo = if github::load_upload_checkpoint_repo(&root, &target_full).is_some() {
+                let repo = if force_upload {
+                    let _ = tx.send(PublishMsg::Progress(format!(
+                        "已开启强制上传，正在确认同名仓库「{}」…",
+                        target_full
+                    )));
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(PublishMsg::Cancelled(
+                            "已取消上传：还没有改动已有仓库。".into(),
+                        ));
+                        return Ok((String::new(), String::new(), Vec::new()));
+                    }
+                    let Some(info) = github::get_repo_info(&token, &target_full)? else {
+                        return Err(format!(
+                            "账号里已经找不到同名仓库「{}」了（可能刚被删除）。请关闭强制上传后重新填写仓库名再试。",
+                            target_full
+                        ));
+                    };
+                    // 强制上传不复用旧上传断点，避免把之前残留的 blob 进度带进来
+                    github::remove_upload_checkpoint();
+                    let _ = tx.send(PublishMsg::Progress(format!(
+                        "正在强制上传到已有仓库「{}」（分支 {}），会覆盖该分支原有文件…",
+                        info.full_name, info.default_branch
+                    )));
+                    info
+                } else if github::load_upload_checkpoint_repo(&root, &target_full).is_some() {
                     let _ = tx.send(PublishMsg::Progress(format!(
                         "发现上次未完成的上传，正在检查仓库「{}」…",
                         target_full
@@ -5249,7 +5469,18 @@ impl App {
                     )?
                 };
                 let total_files = rels.len() + if extra_gi.is_some() { 1 } else { 0 };
-                if !resumed {
+                if force_upload {
+                    github::init_upload_checkpoint(
+                        &root,
+                        &repo.full_name,
+                        &repo.html_url,
+                        &repo.default_branch,
+                    );
+                    let _ = tx.send(PublishMsg::Progress(format!(
+                        "正在强制上传 {} 个文件到已有仓库「{}」…",
+                        total_files, repo.full_name
+                    )));
+                } else if !resumed {
                     // 仓库一创建成功就写好断点记录，避免恰好在这里取消后下次无法接着传
                     github::init_upload_checkpoint(
                         &root,
@@ -6677,6 +6908,54 @@ impl App {
         let mut do_publish = false;
         let mut open_url: Option<String> = None;
         let mut cancel_publish = false;
+        // 同名仓库检测：仓库名合法且已登录时自动检查（输入过程中等 450 毫秒再发请求）
+        let check_target = match (
+            self.github_user.clone(),
+            github::validate_repo_name(&self.repo_name),
+        ) {
+            (Some(user), Ok(name)) => Some((user, name)),
+            _ => None,
+        };
+        if let Some((user, name)) = check_target {
+            let key = format!("{}/{}", user, name).to_lowercase();
+            if self.repo_check_requested_key != key {
+                if self.repo_check_pending_key != key {
+                    self.repo_check_pending_key = key.clone();
+                    self.repo_check_pending_at = Some(Instant::now() + Duration::from_millis(450));
+                    self.publish_preflight = None;
+                    self.force_upload_existing = false;
+                }
+                let due = self
+                    .repo_check_pending_at
+                    .map(|t| Instant::now() >= t)
+                    .unwrap_or(false);
+                if due && self.repo_check_pending_key == key {
+                    self.repo_check_pending_key.clear();
+                    self.repo_check_pending_at = None;
+                    self.publish_preflight = None;
+                    self.start_repo_name_check(user, name, ctx);
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            } else if !self.repo_check_pending_key.is_empty() {
+                self.repo_check_pending_key.clear();
+                self.repo_check_pending_at = None;
+            }
+        } else if !self.repo_check_requested_key.is_empty()
+            || !self.repo_check_pending_key.is_empty()
+            || self.repo_check_exists.is_some()
+            || self.repo_check_error.is_some()
+        {
+            self.repo_check_requested_key.clear();
+            self.repo_check_pending_key.clear();
+            self.repo_check_pending_at = None;
+            self.repo_check_busy = false;
+            self.repo_check_done_key.clear();
+            self.repo_check_exists = None;
+            self.repo_check_error = None;
+            self.force_upload_existing = false;
+            self.publish_preflight = None;
+        }
         if self.publish_preflight.is_none() && self.publish_url.is_none() {
             let pf = self.compute_upload_preflight();
             self.publish_preflight = Some(pf);
@@ -6728,6 +7007,14 @@ impl App {
             )
         };
         let (upload_n, opt_n, upload_bytes, root_display, has_gi) = info;
+        let same_repo_exists_current = github::validate_repo_name(&self.repo_name)
+            .map(|n| {
+                let key = format!("{}/{}", user, n).to_lowercase();
+                self.repo_check_done_key == key
+                    && !self.repo_check_busy
+                    && self.repo_check_exists == Some(true)
+            })
+            .unwrap_or(false);
 
         if let Some(url) = self.publish_url.clone() {
             let full_name = self.publish_full_name.clone().unwrap_or_default();
@@ -6736,10 +7023,14 @@ impl App {
                 notice_frame(GREEN_SOFT, GREEN_BORDER).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new("✓ 发布成功！仓库已经创建，「将上传」里的文件都传上去了")
-                            .size(16.0)
-                            .strong()
-                            .color(GREEN_STRONG),
+                        RichText::new(if self.publish_was_force {
+                            "✓ 强制上传成功！已用「将上传」里的文件覆盖同名仓库的默认分支"
+                        } else {
+                            "✓ 发布成功！仓库已经创建，「将上传」里的文件都传上去了"
+                        })
+                        .size(16.0)
+                        .strong()
+                        .color(GREEN_STRONG),
                     );
                     ui.add_space(4.0);
                     if !full_name.is_empty() {
@@ -6914,6 +7205,27 @@ impl App {
                 ui.add_space(8.0);
             }
 
+            if same_repo_exists_current {
+                ui.add_space(8.0);
+                let mut force = self.force_upload_existing;
+                let force_changed = ui
+                    .checkbox(
+                        &mut force,
+                        RichText::new(
+                            "强制上传到同名仓库（会用本次「将上传」里的文件替换该仓库默认分支上的全部文件和提交历史，原有内容会被覆盖）",
+                        )
+                        .size(13.0)
+                        .strong()
+                        .color(RED),
+                    )
+                    .changed();
+                if force_changed {
+                    self.force_upload_existing = force;
+                    self.publish_preflight = None;
+                    self.publish_error = None;
+                }
+            }
+
             ui.add_space(10.0);
             field_label(ui, "仓库名");
             ui.add_space(3.0);
@@ -7030,10 +7342,15 @@ impl App {
                 });
                 ui.add_space(8.0);
             }
+            let upload_label = if same_repo_exists_current && self.force_upload_existing {
+                format!("强制上传到同名仓库（{} 个文件）", upload_n)
+            } else {
+                format!("创建仓库并上传（{} 个文件）", upload_n)
+            };
             if ui
                 .add_enabled(
                     !self.repo_name.trim().is_empty(),
-                    primary_button(&format!("创建仓库并上传（{} 个文件）", upload_n), 280.0),
+                    primary_button(&upload_label, 280.0),
                 )
                 .clicked()
             {
@@ -8208,8 +8525,7 @@ impl App {
         let mut manual_refresh_dir = false;
         let mut open_file: Option<String> = None;
         let mut do_save = false;
-        let mut do_delete: Option<(String, String)> = None;
-        let mut do_delete_folder: Option<String> = None;
+        let mut do_bulk_delete: Option<Vec<(String, String, bool)>> = None;
         let mut pick_upload = false;
         let mut pick_upload_folder = false;
         let mut new_folder_path: Option<String> = None;
@@ -9454,18 +9770,106 @@ impl App {
                         .cloned()
                         .collect()
                 };
-                let pending = self.edit_delete_pending.clone();
+                // 勾选状态只保留当前列表里看得到的项，切换搜索词/目录后不会误删看不见的内容
+                let visible_paths: HashSet<String> =
+                    entries.iter().map(|e| e.path.clone()).collect();
+                self.edit_checked.retain(|p| visible_paths.contains(p));
+                if self.edit_checked.is_empty() {
+                    self.edit_bulk_delete_confirm = false;
+                }
+                let mut select_all_clicked = false;
+                let mut clear_all_clicked = false;
+                let mut ask_bulk_delete = false;
+                let mut confirm_bulk_delete = false;
+                let mut cancel_bulk_delete = false;
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let all_checked =
+                        !entries.is_empty() && self.edit_checked.len() == entries.len();
+                    let select_label = if all_checked { "取消全选" } else { "全选" };
+                    if ui
+                        .add_enabled(!entries.is_empty(), ghost_button(select_label, 88.0))
+                        .clicked()
+                    {
+                        if all_checked {
+                            clear_all_clicked = true;
+                        } else {
+                            select_all_clicked = true;
+                        }
+                    }
+                    let checked_count = self.edit_checked.len();
+                    let delete_enabled = checked_count > 0 && !self.edit_working;
+                    if ui
+                        .add_enabled(
+                            delete_enabled,
+                            ghost_button(&format!("删除所选（{}）", checked_count), 150.0),
+                        )
+                        .clicked()
+                    {
+                        ask_bulk_delete = true;
+                    }
+                    if checked_count > 0 {
+                        ui.label(
+                            RichText::new(format!("已勾选 {} 项", checked_count))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                });
+                if select_all_clicked {
+                    self.edit_checked = entries.iter().map(|e| e.path.clone()).collect();
+                    self.edit_bulk_delete_confirm = false;
+                }
+                if clear_all_clicked {
+                    self.edit_checked.clear();
+                    self.edit_bulk_delete_confirm = false;
+                }
+                if ask_bulk_delete {
+                    self.edit_bulk_delete_confirm = true;
+                }
+                if self.edit_bulk_delete_confirm && !self.edit_checked.is_empty() {
+                    notice_frame(AMBER_SOFT, AMBER_BORDER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!(
+                                "确定删除勾选的 {} 项吗？选中的文件夹会连同里面的全部文件一起删除，删除后通常无法恢复（本地文件夹不受影响）。",
+                                self.edit_checked.len()
+                            ))
+                            .size(12.5)
+                            .color(TEXT_MAIN),
+                        );
+                        ui.horizontal(|ui| {
+                            if mini_btn(ui, "确认删除", RED, RED_BORDER).clicked() {
+                                confirm_bulk_delete = true;
+                            }
+                            if mini_btn(ui, "取消", TEXT_SUB, CARD_HOVER_BORDER).clicked() {
+                                cancel_bulk_delete = true;
+                            }
+                        });
+                    });
+                }
+                if cancel_bulk_delete {
+                    self.edit_bulk_delete_confirm = false;
+                }
+                if confirm_bulk_delete {
+                    self.edit_bulk_delete_confirm = false;
+                    let targets: Vec<(String, String, bool)> = entries
+                        .iter()
+                        .filter(|e| self.edit_checked.contains(&e.path))
+                        .map(|e| (e.path.clone(), e.sha.clone(), e.is_dir))
+                        .collect();
+                    if !targets.is_empty() {
+                        do_bulk_delete = Some(targets);
+                    }
+                }
                 let mtime_repo_prefix = self.edit_repo_full_name().unwrap_or_default().to_lowercase();
                 let mtime_cache = self.edit_mtime_cache.clone();
                 let mtime_pending = self.edit_mtime_pending.clone();
                 let mut enter_dir: Option<String> = None;
                 let mut open_here: Option<String> = None;
-                let mut confirm_delete: Option<(String, String)> = None;
-                let mut confirm_delete_folder: Option<String> = None;
-                let mut set_pending: Option<String> = None;
-                let mut set_pending_error: Option<String> = None;
-                let mut clear_pending = false;
                 let mut retry_tree = false;
+                let mut checked_now = self.edit_checked.clone();
+                let mut selection_changed = false;
 
                 egui::ScrollArea::vertical()
                     .id_salt("repo_edit_files_scroll")
@@ -9520,6 +9924,15 @@ impl App {
                         }
                         for e in &entries {
                             ui.horizontal_wrapped(|ui| {
+                                let mut is_checked = checked_now.contains(&e.path);
+                                if ui.checkbox(&mut is_checked, "").changed() {
+                                    if is_checked {
+                                        checked_now.insert(e.path.clone());
+                                    } else {
+                                        checked_now.remove(&e.path);
+                                    }
+                                    selection_changed = true;
+                                }
                                 if e.is_dir {
                                     ui.label(
                                         RichText::new(format!("文件夹：{}", e.name))
@@ -9554,24 +9967,8 @@ impl App {
                                             "这个文件夹里有仓库还留着、但本地文件夹里已经没有的文件，可以在上面的列表里勾选删除",
                                         );
                                     }
-                                    if pending.as_deref() == Some(e.path.as_str()) {
-                                        if mini_btn(ui, "确认删除", RED, RED_BORDER).clicked() {
-                                            confirm_delete_folder = Some(e.path.clone());
-                                        }
-                                        if mini_btn(ui, "取消", TEXT_SUB, CARD_HOVER_BORDER).clicked() {
-                                            clear_pending = true;
-                                        }
-                                    } else {
-                                        if mini_btn(ui, "进入 →", ACCENT, ACCENT_BORDER).clicked() {
-                                            enter_dir = Some(e.path.clone());
-                                        }
-                                        if mini_btn(ui, "删除", RED, RED_BORDER).clicked() {
-                                            set_pending = Some(e.path.clone());
-                                            set_pending_error = Some(format!(
-                                                "将删除整个文件夹「{}」以及里面的全部文件。请再点一次「确认删除」；点「取消」可以不删。",
-                                                e.path
-                                            ));
-                                        }
+                                    if mini_btn(ui, "进入 →", ACCENT, ACCENT_BORDER).clicked() {
+                                        enter_dir = Some(e.path.clone());
                                     }
                                 } else {
                                     let mtime_key = format!(
@@ -9618,27 +10015,18 @@ impl App {
                                             show_diff_req = Some(e.path.clone());
                                         }
                                     }
-                                    if pending.as_deref() == Some(e.path.as_str()) {
-                                        if mini_btn(ui, "确认删除", RED, RED_BORDER).clicked() {
-                                            confirm_delete =
-                                                Some((e.path.clone(), e.sha.clone()));
-                                        }
-                                        if mini_btn(ui, "取消", TEXT_SUB, CARD_HOVER_BORDER).clicked() {
-                                            clear_pending = true;
-                                        }
-                                    } else {
-                                        if mini_btn(ui, "编辑", ACCENT, ACCENT_BORDER).clicked() {
-                                            open_here = Some(e.path.clone());
-                                        }
-                                        if mini_btn(ui, "删除", RED, RED_BORDER).clicked() {
-                                            set_pending = Some(e.path.clone());
-                                        }
+                                    if mini_btn(ui, "编辑", ACCENT, ACCENT_BORDER).clicked() {
+                                        open_here = Some(e.path.clone());
                                     }
                                 }
                             });
                         }
                     });
 
+                if selection_changed {
+                    self.edit_checked = checked_now;
+                    self.edit_bulk_delete_confirm = false;
+                }
                 if retry_tree {
                     self.edit_tree_key.clear();
                     self.edit_tree_error = None;
@@ -9647,6 +10035,8 @@ impl App {
                 if let Some(p) = enter_dir {
                     self.edit_path = p;
                     self.edit_delete_pending = None;
+                    self.edit_checked.clear();
+                    self.edit_bulk_delete_confirm = false;
                     self.edit_error = None;
                     self.edit_notice = None;
                     do_load_dir = true;
@@ -9656,29 +10046,6 @@ impl App {
                     self.edit_error = None;
                     self.edit_notice = None;
                     open_file = Some(p);
-                }
-                if let Some((p, s)) = confirm_delete {
-                    self.edit_delete_pending = None;
-                    self.edit_error = None;
-                    self.edit_notice = None;
-                    do_delete = Some((p, s));
-                }
-                if let Some(p) = confirm_delete_folder {
-                    self.edit_delete_pending = None;
-                    self.edit_error = None;
-                    self.edit_notice = None;
-                    do_delete_folder = Some(p);
-                }
-                if let Some(p) = set_pending {
-                    self.edit_delete_pending = Some(p);
-                    if let Some(warn) = set_pending_error {
-                        self.edit_error = Some(warn);
-                        self.edit_notice = None;
-                    }
-                }
-                if clear_pending {
-                    self.edit_delete_pending = None;
-                    self.edit_error = None;
                 }
             }
 
@@ -9782,11 +10149,8 @@ impl App {
         if let Some(p) = open_file {
             self.start_open_edit_file(p, ctx);
         }
-        if let Some((p, s)) = do_delete {
-            self.start_delete_edit_file(p, s, ctx);
-        }
-        if let Some(folder) = do_delete_folder {
-            self.start_delete_edit_folder(folder, ctx);
+        if let Some(targets) = do_bulk_delete {
+            self.start_delete_edit_selected(targets, ctx);
         }
         if pick_upload {
             if let Some(files) = rfd::FileDialog::new()
@@ -11908,6 +12272,38 @@ impl eframe::App for App {
             }
         }
 
+        // 接收第 4 步「同名仓库检测」结果；只采用当前最新仓库名的结果，旧名字的结果直接丢掉
+        loop {
+            match self.repo_check_rx.try_recv() {
+                Ok((key, res)) => {
+                    if key == self.repo_check_requested_key {
+                        self.repo_check_busy = false;
+                        self.repo_check_done_key = key;
+                        match res {
+                            Ok(exists) => {
+                                self.repo_check_exists = Some(exists);
+                                self.repo_check_error = None;
+                            }
+                            Err(e) => {
+                                self.repo_check_exists = None;
+                                self.repo_check_error = Some(e);
+                            }
+                        }
+                        self.publish_preflight = None;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if self.repo_check_busy {
+                        self.repo_check_busy = false;
+                        self.repo_check_error = Some("检测线程意外结束，请重新填写仓库名再试。".into());
+                        self.publish_preflight = None;
+                    }
+                    break;
+                }
+            }
+        }
+
         // 接收「编辑仓库文件」后台操作结果
         // 需要一直取消息：文件最后修改时间是在目录列表读完后由后台线程陆续发回的，
         // 这时 edit_working 已经是 false，如果只在 edit_working 时才接收，界面就会一直停在「读取中」。
@@ -11924,6 +12320,8 @@ impl eframe::App for App {
                     self.edit_tree_error = None;
                     self.edit_error = None;
                     self.edit_delete_pending = None;
+                    self.edit_checked.clear();
+                    self.edit_bulk_delete_confirm = false;
                     self.edit_status.clear();
                     // 后台读取当前目录文件的最后提交时间（显示在文件列表里）
                     self.start_fetch_edit_mtimes(&ctx);
@@ -12083,6 +12481,8 @@ impl eframe::App for App {
                     self.clear_edit_cancel();
                     self.edit_status.clear();
                     self.edit_delete_pending = None;
+                    self.edit_checked.clear();
+                    self.edit_bulk_delete_confirm = false;
                     self.invalidate_current_edit_compare_cache();
                     let paths = std::mem::take(&mut self.edit_mtime_invalidate_paths);
                     let folders = std::mem::take(&mut self.edit_mtime_invalidate_folders);
@@ -12213,7 +12613,10 @@ impl eframe::App for App {
                             "已取消删除文件夹「{}」：共 {} 个文件，停止前已删除 {} 个。",
                             folder, total, done
                         ),
-                        (None, None) => "已取消删除。".to_string(),
+                        (None, None) => format!(
+                            "已取消删除：共 {} 个文件，停止前已删除 {} 个。",
+                            total, done
+                        ),
                     });
                 }
                 Err(TryRecvError::Empty) => {
@@ -12612,6 +13015,15 @@ impl eframe::App for App {
                 self.publish_full_name = None;
                 self.publish_status.clear();
                 self.publish_preflight = None;
+                self.repo_check_requested_key.clear();
+                self.repo_check_pending_key.clear();
+                self.repo_check_pending_at = None;
+                self.repo_check_busy = false;
+                self.repo_check_done_key.clear();
+                self.repo_check_exists = None;
+                self.repo_check_error = None;
+                self.force_upload_existing = false;
+                self.publish_was_force = false;
             }
             if p == Page::Login {
                 self.login_error = None;
@@ -14785,6 +15197,63 @@ fn repo_name_key(name: &str) -> String {
         .collect()
 }
 
+/// 判断本地文件夹的某个名称提示是否就是这个仓库名（精确比较，避免 PalmDeck 这类
+/// 公共前缀把 PalmDeck-Windows 误认成 PalmDeck-Android）。
+fn repo_name_hint_matches(hint: &str, repo_name: &str) -> bool {
+    let hint_key = repo_name_key(hint.trim());
+    let repo_key = repo_name_key(repo_name.trim());
+    !hint_key.is_empty() && hint_key == repo_key
+}
+
+/// 判断当前扫描根目录是否对应指定仓库。
+/// 根目录有仓库识别文件时只认识别文件里的仓库，不参与名称模糊匹配；
+/// 没有识别文件时才看上传记录、文件夹名、推荐仓库名/项目名，而且必须精确匹配仓库名。
+fn current_local_root_for_repo(
+    root: &Path,
+    full: &str,
+    project_name: Option<&str>,
+    suggested_repo_name: &str,
+) -> Option<PathBuf> {
+    // 1）优先看本地文件夹里的仓库专属识别文件：读到就直接认定对应关系，最快也最准
+    if let Some(marker) = store::load_repo_marker(root) {
+        return if store::repo_marker_matches(&marker, full) {
+            Some(root.to_path_buf())
+        } else {
+            None
+        };
+    }
+    // 2）再看上传时保存的「文件夹 → 仓库」关系（忽略用户名变化）
+    let repo_name = full.split_once('/').map(|(_, n)| n).unwrap_or(full).trim();
+    if repo_name_key(repo_name).is_empty() {
+        return None;
+    }
+    if let Some(saved) = store::load_repo(root) {
+        let saved_name = saved
+            .full_name
+            .split_once('/')
+            .map(|(_, n)| n)
+            .unwrap_or(saved.full_name.as_str());
+        if saved_name.trim().eq_ignore_ascii_case(repo_name)
+            || repo_name_hint_matches(saved_name, repo_name)
+        {
+            return Some(root.to_path_buf());
+        }
+    }
+    let folder_name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if repo_name_hint_matches(&folder_name, repo_name)
+        || repo_name_hint_matches(suggested_repo_name, repo_name)
+        || project_name
+            .map(|name| repo_name_hint_matches(name, repo_name))
+            .unwrap_or(false)
+    {
+        return Some(root.to_path_buf());
+    }
+    None
+}
+
 /// 在账号仓库列表里找扫描过的本地文件夹对应的仓库。
 /// 优先用本地文件夹里的仓库识别文件，其次用上传记录，最后才按文件夹名/建议仓库名/项目名宽松匹配。
 /// 返回（完整仓库名, 仓库地址, 默认分支）。
@@ -14859,20 +15328,13 @@ fn find_account_repo_for_report(
     .flatten()
     .collect();
     for hint in &hints {
-        let hint_key = repo_name_key(hint.trim());
-        if hint_key.is_empty() {
+        if repo_name_key(hint.trim()).is_empty() {
             continue;
         }
         if let Some(found) = repos.iter().find(|r| {
             r.full_name
                 .split_once('/')
-                .map(|(_, n)| {
-                    let repo_key = repo_name_key(n);
-                    !repo_key.is_empty()
-                        && (repo_key == hint_key
-                            || repo_key.contains(&hint_key)
-                            || hint_key.contains(&repo_key))
-                })
+                .map(|(_, n)| repo_name_hint_matches(hint, n))
                 .unwrap_or(false)
         }) {
             if let Some(made) = make(found) {
@@ -16522,6 +16984,34 @@ fn notice_from_plan(plan: &ImportPlan) -> ImportNotice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_root_for_repo_does_not_cross_match_similar_repo_names() {
+        let base = std::env::temp_dir().join(format!("ghpub_link_repo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let win = base.join("PalmDeck-Windows");
+        std::fs::create_dir_all(&win).unwrap();
+        store::write_repo_marker_if_needed(&win, "Allezs/PalmDeck-Windows", "", "main").unwrap();
+        assert_eq!(
+            current_local_root_for_repo(&win, "Allezs/PalmDeck-Windows", Some("PalmDeck"), "PalmDeck"),
+            Some(win.clone())
+        );
+        assert_eq!(
+            current_local_root_for_repo(&win, "Allezs/PalmDeck-Android", Some("PalmDeck"), "PalmDeck"),
+            None
+        );
+        // 没有识别文件时按文件夹名精确匹配，也不能被公共前缀带偏
+        std::fs::remove_file(win.join(store::REPO_MARKER_FILE)).unwrap();
+        assert_eq!(
+            current_local_root_for_repo(&win, "Allezs/PalmDeck-Windows", Some("PalmDeck"), ""),
+            Some(win.clone())
+        );
+        assert_eq!(
+            current_local_root_for_repo(&win, "Allezs/PalmDeck-Android", Some("PalmDeck"), ""),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn repo_name_key_ignores_spaces_and_dashes() {
