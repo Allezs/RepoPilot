@@ -3364,6 +3364,59 @@ fn url_encode_component(s: &str) -> String {
     out
 }
 
+/// 把一段文件名内容清理成 GitHub Release 不会改写的 ASCII 片段。
+fn sanitize_release_name_part(s: &str) -> String {
+    let mut out = String::new();
+    let mut pending_sep = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+            if pending_sep && !out.is_empty() && !out.ends_with(['-', '.']) {
+                out.push('-');
+            }
+            pending_sep = false;
+            out.push(c);
+        } else {
+            pending_sep = true;
+        }
+    }
+    out.trim_matches(|c| c == '-' || c == '.').to_string()
+}
+
+/// GitHub 会剥掉 Release 附件原始文件名里的中文等非 ASCII 字符，甚至改成 default/空白。
+/// 这里主动生成安全的 ASCII 上传文件名 `name`，同时返回原文件名作为 Release 页面的显示标签 `label`，
+/// 这样 Release 页面仍然显示中文名，下载地址也稳定可用。
+pub fn release_asset_upload_name(file_name: &str) -> (String, Option<String>) {
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e))
+            if !s.is_empty()
+                && !e.is_empty()
+                && e.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            (s, Some(e))
+        }
+        _ => (file_name, None),
+    };
+    let mut clean_stem = sanitize_release_name_part(stem);
+    if clean_stem.is_empty() {
+        // 文件名主体全是中文时用一个稳定短哈希避免同扩展名的不同附件撞名
+        let mut h: u32 = 2166136261;
+        for b in file_name.as_bytes() {
+            h ^= *b as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        clean_stem = format!("asset-{:08x}", h);
+    }
+    let clean_name = match ext {
+        Some(e) => format!("{}.{}", clean_stem, e),
+        None => clean_stem,
+    };
+    if clean_name == file_name {
+        (clean_name, None)
+    } else {
+        (clean_name, Some(file_name.to_string()))
+    }
+}
+
 /// 把安装包作为 Release 附件上传（走 GitHub 的 uploads 地址，支持二进制文件）。
 /// `progress` 会按已读入并交给 curl 的字节数被反复调用；`cancel` 置为 true 时中途取消并返回 `CANCELLED_ERROR`。
 pub fn upload_release_asset<F>(
@@ -3393,12 +3446,18 @@ where
 
     let base_url = upload_url.split('{').next().unwrap_or(upload_url).trim();
     let sep = if base_url.contains('?') { '&' } else { '?' };
-    let url = format!(
+    // GitHub 会剥掉非 ASCII 原始文件名：上传时用 ASCII 安全名，并用 label 保留中文显示名
+    let (upload_name, display_label) = release_asset_upload_name(file_name);
+    let mut url = format!(
         "{}{}name={}",
         base_url,
         sep,
-        url_encode_component(file_name)
+        url_encode_component(&upload_name)
     );
+    if let Some(label) = &display_label {
+        url.push_str("&label=");
+        url.push_str(&url_encode_component(label));
+    }
 
     let cfg_path = temp_path("hdr");
     let cfg = format!(
@@ -3600,9 +3659,34 @@ pub struct ReleaseDuplicateReport {
 pub struct ReleaseAssetInfo {
     pub id: u64,
     pub name: String,
+    /// GitHub 的附件显示标签（上传时传入的中文原名会保存在这里，Release 页面用它替代原始文件名显示）
+    pub label: String,
     pub size: u64,
     pub digest: Option<String>,
     pub browser_download_url: String,
+}
+
+impl ReleaseAssetInfo {
+    /// Release 页面实际显示的名字：有 label 用 label，否则用原始文件名
+    pub fn display_name(&self) -> &str {
+        let label = self.label.trim();
+        if label.is_empty() {
+            &self.name
+        } else {
+            label
+        }
+    }
+
+    /// 本地文件名是否对应这个 Release 附件（兼容按原始安全名、中文 label 和清理后的 ASCII 名匹配）
+    pub fn matches_local_name(&self, local_name: &str) -> bool {
+        if self.name.eq_ignore_ascii_case(local_name)
+            || self.display_name().eq_ignore_ascii_case(local_name)
+        {
+            return true;
+        }
+        let (ascii_name, _) = release_asset_upload_name(local_name);
+        self.name.eq_ignore_ascii_case(&ascii_name)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3632,6 +3716,7 @@ fn parse_release_assets(arr: &str) -> Vec<ReleaseAssetInfo> {
         assets.push(ReleaseAssetInfo {
             id: json_get_u64(a, "id").unwrap_or(0),
             name,
+            label: json_get_string(a, "label").unwrap_or_default(),
             size: json_get_u64(a, "size").unwrap_or(0),
             digest: json_get_string(a, "digest").filter(|d| !d.trim().is_empty()),
             browser_download_url: json_get_string(a, "browser_download_url").unwrap_or_default(),
@@ -4107,7 +4192,7 @@ pub fn check_release_duplicates(
     for local in &locals {
         for rel in &releases {
             for asset in &rel.assets {
-                let same_name = asset.name.eq_ignore_ascii_case(&local.name);
+                let same_name = asset.matches_local_name(&local.name);
                 let asset_digest = asset.digest.as_deref().and_then(normalize_sha256_digest);
                 // 只比较内容是否相同（SHA-256），不再因为和往期附件同名就提示；
                 // 不同 Release 之间同名附件是允许的。
@@ -4125,7 +4210,7 @@ pub fn check_release_duplicates(
                     matches.push(ReleaseDuplicateMatch {
                         local_label: local.label.clone(),
                         release_tag: rel.tag_name.clone(),
-                        asset_name: asset.name.clone(),
+                        asset_name: asset.display_name().to_string(),
                         kind,
                     });
                 }
@@ -4148,7 +4233,7 @@ pub fn check_release_duplicates(
             let same_name = latest
                 .assets
                 .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(&local.name));
+                .find(|a| a.matches_local_name(&local.name));
             if let Some(asset) = same_name {
                 let size_note = if asset.size == local.size {
                     format!("大小相同（{}）", format_asset_size(local.size))
@@ -4174,7 +4259,10 @@ pub fn check_release_duplicates(
                 };
                 latest_lines.push(format!(
                     "• {}：和上次同名附件「{}」相比，{}，{}",
-                    local.label, asset.name, size_note, sha_note
+                    local.label,
+                    asset.display_name(),
+                    size_note,
+                    sha_note
                 ));
             } else if let Some(asset) = local_sha.and_then(|ld| {
                 latest.assets.iter().find(|a| {
@@ -4189,7 +4277,7 @@ pub fn check_release_duplicates(
                     "• {}：本次是新增附件（{}），和上次的「{}」内容完全相同（SHA-256 相同），只是文件名不同",
                     local.label,
                     format_asset_size(local.size),
-                    asset.name
+                    asset.display_name()
                 ));
             } else {
                 latest_lines.push(format!(
@@ -4219,6 +4307,39 @@ mod tests {
 
     /// 测试里会临时改动 GHPUB_GITHUB_API，串行执行避免多个测试互相抢环境变量
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn release_asset_names_keep_chinese_label() {
+        let (name, label) = release_asset_upload_name("掌控-v1.31.22.apk");
+        assert_eq!(name, "v1.31.22.apk");
+        assert_eq!(label.as_deref(), Some("掌控-v1.31.22.apk"));
+
+        let (name, label) = release_asset_upload_name("RepoPilot.exe");
+        assert_eq!(name, "RepoPilot.exe");
+        assert!(label.is_none());
+
+        let (name, label) = release_asset_upload_name("掌控.apk");
+        assert!(name.starts_with("asset-") && name.ends_with(".apk"), "{}", name);
+        assert_eq!(label.as_deref(), Some("掌控.apk"));
+
+        let (name2, _) = release_asset_upload_name("更新日志.txt");
+        let (name3, _) = release_asset_upload_name("使用说明.txt");
+        assert!(name2.ends_with(".txt") && name3.ends_with(".txt"));
+        assert_ne!(name2, name3);
+
+        let asset = ReleaseAssetInfo {
+            id: 1,
+            name: "v1.31.22.apk".to_string(),
+            label: "掌控-v1.31.22.apk".to_string(),
+            size: 100,
+            digest: None,
+            browser_download_url: String::new(),
+        };
+        assert_eq!(asset.display_name(), "掌控-v1.31.22.apk");
+        assert!(asset.matches_local_name("掌控-v1.31.22.apk"));
+        assert!(asset.matches_local_name("v1.31.22.apk"));
+        assert!(!asset.matches_local_name("other.apk"));
+    }
 
     #[test]
     fn json_and_scope_parsing() {

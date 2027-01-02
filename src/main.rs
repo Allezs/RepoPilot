@@ -3757,7 +3757,7 @@ impl App {
         };
         let full = format!("{}/{}", user, repo);
         let asset_id = asset.id;
-        let asset_name = asset.name.clone();
+        let asset_name = asset.display_name().to_string();
         let tag = target.tag_name.clone();
         self.release_manage_busy = true;
         self.release_manage_error = None;
@@ -3834,14 +3834,14 @@ impl App {
                     // 同名附件（不区分大小写）先删除旧附件，再上传新附件，实现「替换同名附件」
                     let same_name: Vec<github::ReleaseAssetInfo> = existing_assets
                         .iter()
-                        .filter(|a| a.name.eq_ignore_ascii_case(&file_name))
+                        .filter(|a| a.matches_local_name(&file_name))
                         .cloned()
                         .collect();
                     for old in &same_name {
                         if old.id == 0 {
                             return Err(format!(
                                 "同名旧附件「{}」缺少编号，无法自动替换；请刷新 Release 列表后再试。",
-                                old.name
+                                old.display_name()
                             ));
                         }
                         github::delete_release_asset(&token, &full, old.id)?;
@@ -3864,7 +3864,7 @@ impl App {
                     let local_sha = github::release_local_file_sha256(path, &file_name).ok();
                     match remote_assets
                         .iter()
-                        .find(|a| a.name.eq_ignore_ascii_case(&file_name))
+                        .find(|a| a.matches_local_name(&file_name))
                     {
                         Some(asset) => {
                             let size_ok = asset.size == local_size;
@@ -4463,7 +4463,7 @@ impl App {
                             let local_sha = github::release_local_file_sha256(path, &file_name).ok();
                             match remote_assets
                                 .iter()
-                                .find(|a| a.name.eq_ignore_ascii_case(&file_name))
+                                .find(|a| a.matches_local_name(&file_name))
                             {
                                 Some(asset) => {
                                     let size_ok = asset.size == local_size;
@@ -10615,7 +10615,7 @@ impl App {
                                 ui.horizontal_wrapped(|ui| {
                                     let asset_label = RichText::new(format!(
                                         "{}（{}）",
-                                        asset.name,
+                                        asset.display_name(),
                                         format_size(asset.size)
                                     ))
                                     .size(12.2)
@@ -10662,7 +10662,7 @@ impl App {
                         let same_name = target
                             .assets
                             .iter()
-                            .any(|a| a.name.eq_ignore_ascii_case(&name));
+                            .any(|a| a.matches_local_name(&name));
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
@@ -14571,6 +14571,103 @@ fn release_candidates(rep: &ScanReport) -> Vec<&scanner::SkipEntry> {
         .collect()
 }
 
+/// 判断一行里是否包含独立的 `v{version}` 版本号（避免 1.27.1 误匹配 1.27.18）
+fn changelog_line_has_version(line: &str, version: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    let needle = format!("v{}", version.to_ascii_lowercase());
+    let bytes = low.as_bytes();
+    let mut from = 0;
+    while let Some(i) = low[from..].find(&needle) {
+        let p = from + i;
+        let end = p + needle.len();
+        let prev_ok = p == 0 || !bytes[p - 1].is_ascii_alphanumeric();
+        let next_ok = end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'.');
+        if prev_ok && next_ok {
+            return true;
+        }
+        from = p + 1;
+    }
+    false
+}
+
+/// 行里是否出现了类似 v1.2.3 的版本号
+fn changelog_line_has_any_version(line: &str) -> bool {
+    let b = line.as_bytes();
+    (0..b.len()).any(|i| {
+        (b[i] == b'v' || b[i] == b'V') && i + 1 < b.len() && b[i + 1].is_ascii_digit()
+    })
+}
+
+/// 是否像更新日志里一条版本记录的标题行：
+/// 支持 `[1.0.0]`、`## [1.0.0]`、`## v1.0.0` 和 `=电脑端 v1.27.18 / 安卓端 v1.31.22（日期）`
+fn changelog_is_version_heading(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with('=') {
+        return changelog_line_has_any_version(t);
+    }
+    if let Some(rest) = t.strip_prefix('[') {
+        return rest
+            .trim_start()
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit);
+    }
+    if let Some(rest) = t.strip_prefix('#') {
+        let rest = rest.trim_start_matches('#').trim_start();
+        return rest.starts_with('[')
+            || rest.starts_with('v')
+            || rest.starts_with('V')
+            || rest.starts_with('=')
+            || rest
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit);
+    }
+    false
+}
+
+/// 从 start 所在行开始截取内容，直到下一条版本记录标题行为止
+fn changelog_slice_section(text: &str, start: usize) -> &str {
+    let mut offset = start;
+    let mut first = true;
+    for line in text[start..].split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        if first {
+            first = false;
+            continue;
+        }
+        if changelog_is_version_heading(line) {
+            return text[start..line_start].trim();
+        }
+    }
+    text[start..].trim()
+}
+
+/// 从更新日志里提取 version 对应的那一段：
+/// 先按原来的 `[版本号]` 标记查找，再兼容 `=电脑端 v1.27.18 / 安卓端 v1.31.22（日期）` 这类标题。
+fn extract_changelog_section(text: &str, version: &str) -> Option<String> {
+    let marker = format!("[{}]", version);
+    if let Some(pos) = text.find(&marker) {
+        let section = changelog_slice_section(text, pos);
+        if !section.is_empty() {
+            return Some(section.to_string());
+        }
+    }
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        if changelog_is_version_heading(line) && changelog_line_has_version(line, version) {
+            let section = changelog_slice_section(text, line_start);
+            if !section.is_empty() {
+                return Some(section.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// 从项目根目录的更新日志里带出当前版本的说明；找不到就生成一段简短说明
 fn default_release_notes(root: &Path, version: &str) -> String {
     let ver = version.trim().trim_start_matches(['v', 'V']);
@@ -14584,22 +14681,13 @@ fn default_release_notes(root: &Path, version: &str) -> String {
         let path = root.join(name);
         if let Ok(text) = read_text_file(&path) {
             let text = text.replace("\r\n", "\n");
-            let marker = format!("[{}]", ver);
-            if let Some(pos) = text.find(&marker) {
-                let rest = &text[pos..];
-                let end = rest[marker.len()..]
-                    .find("\n[")
-                    .map(|i| i + marker.len())
-                    .unwrap_or(rest.len());
-                let section = rest[..end].trim();
-                if !section.is_empty() {
-                    let mut out = section.to_string();
-                    if out.chars().count() > 3000 {
-                        out = out.chars().take(3000).collect::<String>();
-                        out.push_str("\n…（内容较长，已截断）");
-                    }
-                    return out;
+            if let Some(section) = extract_changelog_section(&text, ver) {
+                let mut out = section;
+                if out.chars().count() > 3000 {
+                    out = out.chars().take(3000).collect::<String>();
+                    out.push_str("\n…（内容较长，已截断）");
                 }
+                return out;
             }
         }
     }
@@ -16669,6 +16757,27 @@ SRC\MAIN.RS
         assert!(!notes.contains("新版本"));
         let fallback = default_release_notes(&root, "9.9.9");
         assert!(fallback.contains("v9.9.9"));
+
+        // 兼容《掌控 / PalmDeck》这类“=电脑端 vX / 安卓端 vY（日期）”格式
+        let root2 = std::env::temp_dir().join(format!("ghpub_release_multi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root2);
+        std::fs::create_dir_all(&root2).unwrap();
+        std::fs::write(
+            root2.join("更新日志.txt"),
+            "掌控 / PalmDeck 更新日志\n=电脑端 v1.27.18 / 安卓端 v1.31.22（2027-01-02）\n----------------------------------------------------------------\n修复隐藏启动问题。\n\n\n=电脑端 v1.27.17 / 安卓端 v1.31.22（2027-01-02）\n----------------------------------------------------------------\n旧版本内容。\n",
+        )
+        .unwrap();
+        let multi_notes = default_release_notes(&root2, "1.27.18");
+        assert!(multi_notes.contains("=电脑端 v1.27.18"));
+        assert!(multi_notes.contains("修复隐藏启动问题"));
+        assert!(!multi_notes.contains("旧版本内容"));
+        let android_notes = default_release_notes(&root2, "1.31.22");
+        assert!(android_notes.contains("修复隐藏启动问题"));
+        assert!(!android_notes.contains("旧版本内容"));
+        let no_partial = default_release_notes(&root2, "1.27.1");
+        assert!(no_partial.contains("发布 v1.27.1 版本"));
+        assert!(!no_partial.contains("修复隐藏启动问题"));
+        let _ = std::fs::remove_dir_all(&root2);
 
         assert_eq!(next_release_tag("v1.0.0"), "v1.0.1");
         assert_eq!(next_release_tag("v1.0.9"), "v1.0.10");
